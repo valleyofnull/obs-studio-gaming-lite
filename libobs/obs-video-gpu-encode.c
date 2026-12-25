@@ -17,6 +17,11 @@
 
 #include "obs-internal.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 
 #define NBSP "\xC2\xA0"
@@ -30,6 +35,9 @@ static void *gpu_encode_thread(void *data)
 
 	da_init(encoders);
 
+#ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
 	os_set_thread_name("obs gpu encode thread");
 	const char *gpu_encode_thread_name = profile_store_name(
 		obs_get_profiler_name_store(), "obs_gpu_encode_thread(%g" NBSP "ms)", interval / 1000000.);
@@ -264,8 +272,13 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 
 	video->gpu_encode_stop = false;
 
-	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
-	for (size_t i = 0; i < NUM_ENCODE_TEXTURES; i++) {
+	/* Multitrack / Twitch Enhanced Broadcasting encoder-only mixes don't need
+	 * 10 maximum-priority shared textures each; 6 provides ample 100ms+@60fps
+	 * / 200ms+@30fps pipeline headroom while cutting shared VRAM by 40%. */
+	const size_t num_encode_textures = video->encoder_only_mix ? 6 : NUM_ENCODE_TEXTURES;
+
+	deque_reserve(&video->gpu_encoder_avail_queue, num_encode_textures);
+	for (size_t i = 0; i < num_encode_textures; i++) {
 		gs_texture_t *tex;
 		gs_texture_t *tex_uv;
 

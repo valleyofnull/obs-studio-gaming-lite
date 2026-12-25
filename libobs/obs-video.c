@@ -97,6 +97,8 @@ static inline void render_displays(void)
 
 	if (!obs->data.valid)
 		return;
+	if (os_atomic_load_long(&obs->data.enabled_displays) <= 0)
+		return;
 
 	gs_enter_context(obs->video.graphics);
 
@@ -159,7 +161,8 @@ static inline void draw_mix_texture(const size_t mix_idx)
 {
 	gs_texture_t *tex = obs->video.mixes.array[mix_idx]->render_texture;
 	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_eparam_t *param = gs_effect_get_param_by_name(effect, "image");
+	gs_eparam_t *param = obs->video.default_param_image ? obs->video.default_param_image
+							    : gs_effect_get_param_by_name(effect, "image");
 	gs_effect_set_texture_srgb(param, tex);
 
 	gs_enable_framebuffer_srgb(true);
@@ -267,11 +270,13 @@ static inline gs_effect_t *get_scale_effect(struct obs_core_video_mix *mix, uint
 }
 
 static const char *render_output_texture_name = "render_output_texture";
-static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix)
+static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix, gs_texture_t *src_texture)
 {
 	struct obs_video_info *const ovi = &mix->ovi;
-	gs_texture_t *texture = mix->render_texture;
+	gs_texture_t *texture = src_texture ? src_texture : mix->render_texture;
 	gs_texture_t *target = mix->output_texture;
+	if (!target)
+		return texture;
 	const uint32_t width = gs_texture_get_width(target);
 	const uint32_t height = gs_texture_get_height(target);
 	if ((width == ovi->base_width) && (height == ovi->base_height))
@@ -321,9 +326,11 @@ static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix
 	return target;
 }
 
-static void render_convert_plane(gs_effect_t *effect, gs_texture_t *target, const char *tech_name)
+static void render_convert_plane(gs_effect_t *effect, gs_texture_t *target, gs_technique_t *tech,
+				 const char *tech_name)
 {
-	gs_technique_t *tech = gs_effect_get_technique(effect, tech_name);
+	if (!tech)
+		tech = gs_effect_get_technique(effect, tech_name);
 
 	const uint32_t width = gs_texture_get_width(target);
 	const uint32_t height = gs_texture_get_height(target);
@@ -349,15 +356,16 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 {
 	profile_start(render_convert_texture_name);
 
-	gs_effect_t *effect = obs->video.conversion_effect;
-	gs_eparam_t *color_vec0 = gs_effect_get_param_by_name(effect, "color_vec0");
-	gs_eparam_t *color_vec1 = gs_effect_get_param_by_name(effect, "color_vec1");
-	gs_eparam_t *color_vec2 = gs_effect_get_param_by_name(effect, "color_vec2");
-	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
-	gs_eparam_t *width_i = gs_effect_get_param_by_name(effect, "width_i");
-	gs_eparam_t *height_i = gs_effect_get_param_by_name(effect, "height_i");
-	gs_eparam_t *sdr_white_nits_over_maximum = gs_effect_get_param_by_name(effect, "sdr_white_nits_over_maximum");
-	gs_eparam_t *hdr_lw = gs_effect_get_param_by_name(effect, "hdr_lw");
+	struct obs_core_video *core = &obs->video;
+	gs_effect_t *effect = core->conversion_effect;
+	gs_eparam_t *color_vec0 = core->conv_param_color_vec0;
+	gs_eparam_t *color_vec1 = core->conv_param_color_vec1;
+	gs_eparam_t *color_vec2 = core->conv_param_color_vec2;
+	gs_eparam_t *image = core->conv_param_image;
+	gs_eparam_t *width_i = core->conv_param_width_i;
+	gs_eparam_t *height_i = core->conv_param_height_i;
+	gs_eparam_t *sdr_white_nits_over_maximum = core->conv_param_sdr_white_nits_over_maximum;
+	gs_eparam_t *hdr_lw = core->conv_param_hdr_lw;
 
 	struct vec4 vec0, vec1, vec2;
 	vec4_set(&vec0, video->color_matrix[4], video->color_matrix[5], video->color_matrix[6], video->color_matrix[7]);
@@ -374,7 +382,8 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 		gs_effect_set_vec4(color_vec0, &vec0);
 		gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
 		gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-		render_convert_plane(effect, convert_textures[0], video->conversion_techs[0]);
+		render_convert_plane(effect, convert_textures[0], video->conversion_tech_ptrs[0],
+				     video->conversion_techs[0]);
 
 		if (convert_textures[1]) {
 			gs_effect_set_texture(image, texture);
@@ -385,7 +394,8 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 			gs_effect_set_float(height_i, video->conversion_height_i);
 			gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
 			gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-			render_convert_plane(effect, convert_textures[1], video->conversion_techs[1]);
+			render_convert_plane(effect, convert_textures[1], video->conversion_tech_ptrs[1],
+					     video->conversion_techs[1]);
 
 			if (convert_textures[2]) {
 				gs_effect_set_texture(image, texture);
@@ -394,7 +404,8 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 				gs_effect_set_float(height_i, video->conversion_height_i);
 				gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
 				gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-				render_convert_plane(effect, convert_textures[2], video->conversion_techs[2]);
+				render_convert_plane(effect, convert_textures[2], video->conversion_tech_ptrs[2],
+						     video->conversion_techs[2]);
 			}
 		}
 	}
@@ -442,7 +453,8 @@ static inline void stage_output_texture(struct obs_core_video_mix *video, int cu
 	profile_end(stage_output_texture_name);
 }
 
-static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
+static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info,
+			       bool *released_sync)
 {
 	bool duplicate = !video->gpu_encoder_avail_queue.size ||
 			 (video->gpu_encoder_queue.size && vframe_info->count > 1);
@@ -501,6 +513,10 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 #ifdef _WIN32
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
 	gs_texture_release_sync(tf.tex, ++tf.lock_key);
+	if (released_sync)
+		*released_sync = true;
+#else
+	UNUSED_PARAMETER(released_sync);
 #endif
 	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
@@ -512,15 +528,18 @@ finish:
 
 extern void full_stop(struct obs_encoder *encoder);
 
-static inline void encode_gpu(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
+static inline void encode_gpu(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info,
+			      bool *released_sync)
 {
-	while (queue_frame(video, raw_active, vframe_info))
+	while (queue_frame(video, raw_active, vframe_info, released_sync))
 		;
 }
 
 static const char *output_gpu_encoders_name = "output_gpu_encoders";
-static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_active)
+static bool output_gpu_encoders(struct obs_core_video_mix *video, bool raw_active)
 {
+	bool released_sync = false;
+
 	profile_start(output_gpu_encoders_name);
 
 	if (!video->texture_converted)
@@ -532,28 +551,46 @@ static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_activ
 	deque_pop_front(&video->vframe_info_buffer_gpu, &vframe_info, sizeof(vframe_info));
 
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	encode_gpu(video, raw_active, &vframe_info);
+	encode_gpu(video, raw_active, &vframe_info, &released_sync);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 end:
 	profile_end(output_gpu_encoders_name);
+	return released_sync;
 }
 
-static inline void render_video(struct obs_core_video_mix *video, bool raw_active, const bool gpu_active,
+static inline bool render_video(struct obs_core_video_mix *video, bool raw_active, const bool gpu_active,
 				int cur_texture)
 {
+	bool gpu_flushed = false;
+
 	gs_begin_scene();
 
 	gs_enable_depth_test(false);
 	gs_set_cull_mode(GS_NEITHER);
 
-	render_main_texture(video);
+	/* Fast-path for Twitch Enhanced Broadcasting / multitrack encoder-only mixes:
+	 * skip full-canvas clear + blit copy when another mix already rendered the
+	 * identical view/resolution/color-space this frame, and read directly from
+	 * the primary mix's render_texture. */
+	gs_texture_t *main_tex = NULL;
+	size_t reuse_idx = 0;
+	if (video->encoder_only_mix && can_reuse_mix_texture(video, &reuse_idx)) {
+		main_tex = obs->video.mixes.array[reuse_idx]->render_texture;
+		video->texture_rendered = true;
+	} else {
+		render_main_texture(video);
+		main_tex = video->render_texture;
+	}
 
 	if (raw_active || gpu_active) {
+		if (raw_active && !video->raw_surfaces_initialized)
+			obs_ensure_raw_video_surfaces(video);
+
 		gs_texture_t *const *convert_textures = video->convert_textures;
 		gs_stagesurf_t *const *copy_surfaces = video->copy_surfaces[cur_texture];
 		size_t channel_count = NUM_CHANNELS;
-		gs_texture_t *output_texture = render_output_texture(video);
+		gs_texture_t *output_texture = render_output_texture(video, main_tex);
 
 		if (gpu_active) {
 			convert_textures = video->convert_textures_encode;
@@ -568,7 +605,7 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 		}
 
 		if (gpu_active) {
-			output_gpu_encoders(video, raw_active);
+			gpu_flushed = output_gpu_encoders(video, raw_active);
 		}
 
 		if (raw_active) {
@@ -581,6 +618,8 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 	gs_enable_blending(true);
 
 	gs_end_scene();
+
+	return gpu_flushed;
 }
 
 static inline bool download_frame(struct obs_core_video_mix *video, int prev_texture, struct video_data *frame)
@@ -863,6 +902,25 @@ static inline void video_sleep(struct obs_core_video *video, uint64_t *p_time, u
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 }
 
+static inline bool view_has_active_transition(struct obs_view *view)
+{
+	if (!view)
+		return false;
+
+	bool active = false;
+	pthread_mutex_lock(&view->channels_mutex);
+	for (size_t i = 0; i < MAX_CHANNELS; i++) {
+		struct obs_source *source = view->channels[i];
+		if (source && source->info.type == OBS_SOURCE_TYPE_TRANSITION &&
+		    (source->transitioning_video || source->transitioning_audio)) {
+			active = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&view->channels_mutex);
+	return active;
+}
+
 static const char *output_frame_gs_context_name = "gs_context(video->graphics)";
 static const char *output_frame_render_video_name = "render_video";
 static const char *output_frame_download_frame_name = "download_frame";
@@ -872,11 +930,22 @@ static inline void output_frame(struct obs_core_video_mix *video)
 {
 	const bool raw_active = video->raw_was_active;
 	const bool gpu_active = video->gpu_was_active;
+	const bool has_displays = os_atomic_load_long(&obs->data.enabled_displays) > 0;
+
+	if (!raw_active && !gpu_active && !has_displays) {
+		pthread_mutex_lock(&obs->data.draw_callbacks_mutex);
+		const bool has_callbacks = obs->data.draw_callbacks.num > 0 || obs->data.rendered_callbacks.num > 0;
+		pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
+
+		if (!has_callbacks && !view_has_active_transition(video->view))
+			return;
+	}
 
 	int cur_texture = video->cur_texture;
 	int prev_texture = cur_texture == 0 ? NUM_TEXTURES - 1 : cur_texture - 1;
 	struct video_data frame;
 	bool frame_ready = 0;
+	bool gpu_flushed = false;
 
 	memset(&frame, 0, sizeof(struct video_data));
 
@@ -885,7 +954,7 @@ static inline void output_frame(struct obs_core_video_mix *video)
 
 	profile_start(output_frame_render_video_name);
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_RENDER_VIDEO, output_frame_render_video_name);
-	render_video(video, raw_active, gpu_active, cur_texture);
+	gpu_flushed = render_video(video, raw_active, gpu_active, cur_texture);
 	GS_DEBUG_MARKER_END();
 	profile_end(output_frame_render_video_name);
 
@@ -895,9 +964,19 @@ static inline void output_frame(struct obs_core_video_mix *video)
 		profile_end(output_frame_download_frame_name);
 	}
 
+#ifdef _WIN32
+	const bool need_flush = raw_active || (gpu_active && !gpu_flushed) || (!gpu_active && !has_displays);
+	if (need_flush) {
+		profile_start(output_frame_gs_flush_name);
+		gs_flush();
+		profile_end(output_frame_gs_flush_name);
+	}
+#else
+	UNUSED_PARAMETER(gpu_flushed);
 	profile_start(output_frame_gs_flush_name);
 	gs_flush();
 	profile_end(output_frame_gs_flush_name);
+#endif
 
 	gs_leave_context();
 	profile_end(output_frame_gs_context_name);
@@ -1161,6 +1240,7 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 void *obs_graphics_thread(void *param)
 {
 #ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	struct winrt_state winrt;
 	init_winrt_state(&winrt);
 #endif // #ifdef _WIN32

@@ -174,7 +174,17 @@ static void adjust_video_encoder_scaling(const obs_video_info &ovi, obs_encoder_
 	}
 
 	obs_encoder_set_scaled_size(video_encoder, requested_width, requested_height);
-	obs_encoder_set_gpu_scale_type(video_encoder, encoder_config.gpu_scale_type.value_or(OBS_SCALE_BICUBIC));
+	obs_scale_type scale_type = OBS_SCALE_BICUBIC;
+	if (requested_width == ovi.base_width && requested_height == ovi.base_height) {
+		scale_type = OBS_SCALE_DISABLE;
+	} else if (encoder_config.gpu_scale_type.has_value()) {
+		scale_type = *encoder_config.gpu_scale_type;
+	} else if (requested_height <= 540) {
+		/* Low-res secondary Twitch Enhanced Broadcasting renditions (480p/360p/160p):
+		 * bilinear avoids 16-tap bicubic GPU overhead with negligible visual impact. */
+		scale_type = OBS_SCALE_BILINEAR;
+	}
+	obs_encoder_set_gpu_scale_type(video_encoder, scale_type);
 	obs_encoder_set_preferred_video_format(video_encoder, encoder_config.format.value_or(VIDEO_FORMAT_NV12));
 	obs_encoder_set_preferred_color_space(video_encoder, encoder_config.colorspace.value_or(VIDEO_CS_709));
 	obs_encoder_set_preferred_range(video_encoder, encoder_config.range.value_or(VIDEO_RANGE_PARTIAL));
@@ -294,6 +304,28 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 		obs_data_set_int(encoder_settings, "profile", vaapi_profile);
 	}
 	obs_data_set_bool(encoder_settings, "disable_scenecut", true);
+
+	/* Single-PC Esports Enhanced Broadcasting optimization:
+	 * Eliminate CUDA shader contention (Look-ahead, Psycho Visual Tuning on secondary
+	 * renditions) and halve secondary NVENC silicon load (Single-Pass + P4 cap) while
+	 * keeping track 0 (main rendition) crisp and fully compliant with Twitch ingest. */
+	if (strstr(encoder_type, "nvenc")) {
+		obs_data_set_bool(encoder_settings, "lookahead", false);
+		if (encoder_index > 0) {
+			obs_data_set_bool(encoder_settings, "psycho_aq", false);
+			obs_data_set_string(encoder_settings, "multipass", "disabled");
+			const char *preset = obs_data_get_string(encoder_settings, "preset2");
+			if (preset && (astrcmpi(preset, "p5") == 0 || astrcmpi(preset, "p6") == 0 ||
+				       astrcmpi(preset, "p7") == 0)) {
+				obs_data_set_string(encoder_settings, "preset2", "p4");
+			}
+		} else {
+			const char *mp = obs_data_get_string(encoder_settings, "multipass");
+			if (mp && astrcmpi(mp, "fullres") == 0) {
+				obs_data_set_string(encoder_settings, "multipass", "qres");
+			}
+		}
+	}
 
 	OBSEncoderAutoRelease video_encoder =
 		obs_video_encoder_create(encoder_type, name_buffer, encoder_settings, nullptr);
