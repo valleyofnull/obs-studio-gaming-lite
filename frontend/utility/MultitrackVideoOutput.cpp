@@ -161,7 +161,9 @@ static OBSOutputAutoRelease create_recording_output(obs_data_t *settings)
 
 static void adjust_video_encoder_scaling(const obs_video_info &ovi, obs_encoder_t *video_encoder,
 					 const GoLiveApi::VideoEncoderConfiguration &encoder_config,
-					 size_t encoder_index)
+					 size_t encoder_index,
+					 const MultitrackVideoLightweightConfig &lightweight_config,
+					 bool &overrides_applied)
 {
 	auto requested_width = encoder_config.width;
 	auto requested_height = encoder_config.height;
@@ -179,10 +181,12 @@ static void adjust_video_encoder_scaling(const obs_video_info &ovi, obs_encoder_
 		scale_type = OBS_SCALE_DISABLE;
 	} else if (encoder_config.gpu_scale_type.has_value()) {
 		scale_type = *encoder_config.gpu_scale_type;
-	} else if (requested_height <= 540) {
-		/* Low-res secondary Twitch Enhanced Broadcasting renditions (480p/360p/160p):
+	} else if (lightweight_config.enabled && encoder_index > 0 &&
+		   astrcmpi(lightweight_config.secondary_profile.c_str(), "auto") != 0 && requested_height <= 540) {
+		/* Low-res secondary Enhanced Broadcasting renditions (480p/360p/160p):
 		 * bilinear avoids 16-tap bicubic GPU overhead with negligible visual impact. */
 		scale_type = OBS_SCALE_BILINEAR;
+		overrides_applied = true;
 	}
 	obs_encoder_set_gpu_scale_type(video_encoder, scale_type);
 	obs_encoder_set_preferred_video_format(video_encoder, encoder_config.format.value_or(VIDEO_FORMAT_NV12));
@@ -233,9 +237,139 @@ static bool encoder_available(const char *type)
 	return false;
 }
 
+static int nvenc_preset_rank(const char *preset)
+{
+	if (!preset || (preset[0] != 'p' && preset[0] != 'P') || preset[1] < '1' || preset[1] > '7' ||
+	    preset[2] != '\0') {
+		return 0;
+	}
+	return preset[1] - '0';
+}
+
+static int nvenc_multipass_rank(const char *multipass)
+{
+	if (!multipass || !*multipass) {
+		return -1;
+	}
+	if (astrcmpi(multipass, "disabled") == 0) {
+		return 0;
+	}
+	if (astrcmpi(multipass, "qres") == 0) {
+		return 1;
+	}
+	if (astrcmpi(multipass, "fullres") == 0) {
+		return 2;
+	}
+	return -1;
+}
+
+static bool apply_lightweight_nvenc_overrides(obs_data_t *settings, const char *encoder_type, size_t encoder_index,
+					      const GoLiveApi::VideoEncoderConfiguration &encoder_config,
+					      const MultitrackVideoLightweightConfig &lw)
+{
+	if (!lw.enabled || !strstr(encoder_type, "nvenc")) {
+		return false;
+	}
+
+	/* Modern obs-nvenc (v2) uses "preset" and "adaptive_quantization";
+	 * legacy compat/ffmpeg NVENC uses "preset2" and "psycho_aq". */
+	const bool is_v2 = strncmp(encoder_type, "obs_nvenc_", 10) == 0;
+	const char *preset_key = is_v2 ? "preset" : "preset2";
+	const char *aq_key = is_v2 ? "adaptive_quantization" : "psycho_aq";
+
+	bool changed = false;
+
+	const char *target_preset = nullptr;
+	const char *target_multipass = nullptr;
+
+	if (encoder_index == 0) {
+		if (astrcmpi(lw.main_preset.c_str(), "auto") != 0) {
+			target_preset = lw.main_preset.c_str();
+		}
+		if (astrcmpi(lw.main_multipass.c_str(), "auto") != 0) {
+			target_multipass = lw.main_multipass.c_str();
+		}
+	} else {
+		if (astrcmpi(lw.secondary_profile.c_str(), "esport") == 0) {
+			target_preset = "p3";
+			target_multipass = "disabled";
+		} else if (astrcmpi(lw.secondary_profile.c_str(), "balanced") == 0) {
+			target_preset = "p4";
+			target_multipass = "disabled";
+		}
+	}
+
+	/* Cap preset without ever upgrading a lighter platform preset. */
+	if (target_preset) {
+		const int target_rank = nvenc_preset_rank(target_preset);
+		const char *cur_preset = obs_data_has_user_value(settings, preset_key)
+						 ? obs_data_get_string(settings, preset_key)
+						 : obs_data_get_string(settings, is_v2 ? "preset2" : "preset");
+		const int cur_rank = nvenc_preset_rank(cur_preset);
+		/* When omitted by platform config, OBS NVENC defaults to p5 (rank 5) or p4 (rank 4). */
+		if (target_rank > 0 && (cur_rank == 0 || cur_rank > target_rank)) {
+			obs_data_set_string(settings, preset_key, target_preset);
+			if (!is_v2 && obs_data_has_user_value(settings, "preset")) {
+				obs_data_set_string(settings, "preset", target_preset);
+			}
+			changed = true;
+		}
+	}
+
+	/* Cap multipass without ever upgrading a lighter platform multipass mode. */
+	if (target_multipass) {
+		const int target_rank = nvenc_multipass_rank(target_multipass);
+		const char *cur_mp = obs_data_has_user_value(settings, "multipass")
+					     ? obs_data_get_string(settings, "multipass")
+					     : nullptr;
+		const int cur_rank = nvenc_multipass_rank(cur_mp);
+		if (target_rank >= 0 && (cur_rank < 0 || cur_rank > target_rank)) {
+			obs_data_set_string(settings, "multipass", target_multipass);
+			changed = true;
+		}
+	}
+
+	/* Control CUDA-based NVENC features (Look-ahead & Adaptive Quantization). */
+	const bool cuda_disable_all = astrcmpi(lw.cuda_mode.c_str(), "disable_all") == 0;
+	const bool cuda_aq_main_only = astrcmpi(lw.cuda_mode.c_str(), "aq_main_only") == 0;
+	if (cuda_disable_all || cuda_aq_main_only) {
+		obs_data_set_bool(settings, "lookahead", false);
+		changed = true;
+
+		if (cuda_disable_all || encoder_index > 0) {
+			obs_data_set_bool(settings, aq_key, false);
+			if (!is_v2 && obs_data_has_user_value(settings, "adaptive_quantization")) {
+				obs_data_set_bool(settings, "adaptive_quantization", false);
+			}
+		}
+	}
+
+	if (changed) {
+		blog(LOG_INFO,
+		     "MultitrackVideoOutput [Lightweight Esport]: encoder %zu (%s %" PRIu32 "x%" PRIu32
+		     ") preset=%s multipass=%s lookahead=%s %s=%s",
+		     encoder_index, encoder_type, encoder_config.width, encoder_config.height,
+		     obs_data_has_user_value(settings, preset_key) ? obs_data_get_string(settings, preset_key)
+								   : "(default)",
+		     obs_data_has_user_value(settings, "multipass") ? obs_data_get_string(settings, "multipass")
+								    : "(default)",
+		     obs_data_has_user_value(settings, "lookahead")
+			     ? (obs_data_get_bool(settings, "lookahead") ? "true" : "false")
+			     : "(default)",
+		     aq_key,
+		     obs_data_has_user_value(settings, aq_key)
+			     ? (obs_data_get_bool(settings, aq_key) ? "true" : "false")
+			     : "(default)");
+	}
+
+	return changed;
+}
+
 static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t encoder_index,
 						  const GoLiveApi::VideoEncoderConfiguration &encoder_config,
-						  const OBSCanvasAutoRelease &canvas)
+						  const OBSCanvasAutoRelease &canvas,
+						  const MultitrackVideoLightweightConfig &lightweight_config,
+						  bool &overrides_applied)
 {
 	auto encoder_type = encoder_config.type.c_str();
 	if (!encoder_available(encoder_type)) {
@@ -247,88 +381,86 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 
 	// settings.dump() produces "null" when the config omits encoder settings, which
 	// obs_data_create_from_json cannot parse. Fall back to empty settings so the encoder uses its defaults.
-	OBSDataAutoRelease encoder_settings =
-		encoder_config.settings.is_object() ? obs_data_create_from_json(encoder_config.settings.dump().c_str())
-						    : obs_data_create();
+	auto build_base_settings = [&]() -> OBSDataAutoRelease {
+		OBSDataAutoRelease s = encoder_config.settings.is_object()
+					       ? obs_data_create_from_json(encoder_config.settings.dump().c_str())
+					       : obs_data_create();
+
+		/* VAAPI-based encoders unfortunately use an integer for "profile". Until a string-based "profile" can
+		 * be used with VAAPI, find the corresponding integer value and update the settings with an integer-based
+		 * "profile".
+		 */
+		if (strstr(encoder_type, "vaapi")) {
+			// Move the "profile" string to "profile_str".
+			const char *profile_str = obs_data_get_string(s, "profile");
+			obs_data_set_string(s, "profile_str", profile_str);
+			obs_data_item_t *profile_item = obs_data_item_byname(s, "profile");
+			obs_data_item_remove(&profile_item);
+			obs_data_item_release(&profile_item);
+
+			// Find the vaapi_profile integer based on codec type and "profile" string.
+			int vaapi_profile;
+			const char *codec = obs_get_encoder_codec(encoder_type);
+			if (strcmp(codec, "h264") == 0) {
+				if (astrcmpi(profile_str, h264_main) == 0) {
+					vaapi_profile = AV_PROFILE_H264_MAIN;
+				} else if (astrcmpi(profile_str, h264_high) == 0) {
+					vaapi_profile = AV_PROFILE_H264_HIGH;
+				} else if (astrcmpi(profile_str, h264_cb) == 0) {
+					vaapi_profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
+				} else {
+					blog(LOG_WARNING, "Unsupported H264 profile '%s', setting to Main profile",
+					     profile_str);
+					vaapi_profile = AV_PROFILE_H264_MAIN;
+				}
+			} else if (strcmp(codec, "hevc") == 0) {
+				if (astrcmpi(profile_str, hevc_main) == 0) {
+					vaapi_profile = AV_PROFILE_HEVC_MAIN;
+				} else if (astrcmpi(profile_str, hevc_main10) == 0) {
+					vaapi_profile = AV_PROFILE_HEVC_MAIN_10;
+				} else {
+					blog(LOG_WARNING, "Unsupported HEVC profile '%s', setting to Main profile",
+					     profile_str);
+					vaapi_profile = AV_PROFILE_HEVC_MAIN;
+				}
+			} else if (strcmp(codec, "av1") == 0) {
+				if (astrcmpi(profile_str, av1_main) == 0) {
+					vaapi_profile = AV_PROFILE_AV1_MAIN;
+				} else {
+					blog(LOG_WARNING, "Unsupported AV1 profile '%s', setting to Main profile",
+					     profile_str);
+					vaapi_profile = AV_PROFILE_AV1_MAIN;
+				}
+			} else {
+				vaapi_profile = AV_PROFILE_UNKNOWN;
+				blog(LOG_WARNING, "Unsupported codec '%s', setting profile to unknown", codec);
+			}
+			obs_data_set_int(s, "profile", vaapi_profile);
+		}
+		obs_data_set_bool(s, "disable_scenecut", true);
+		return s;
+	};
+
 	if (!encoder_config.settings.is_object()) {
 		blog(LOG_INFO, "Encoder %zu has no settings, using defaults", encoder_index);
 	}
 
-	/* VAAPI-based encoders unfortunately use an integer for "profile". Until a string-based "profile" can be used with
-	 * VAAPI, find the corresponding integer value and update the settings with an integer-based "profile".
-	 */
-	if (strstr(encoder_type, "vaapi")) {
-		// Move the "profile" string to "profile_str".
-		const char *profile_str = obs_data_get_string(encoder_settings, "profile");
-		obs_data_set_string(encoder_settings, "profile_str", profile_str);
-		obs_data_item_t *profile_item = obs_data_item_byname(encoder_settings, "profile");
-		obs_data_item_remove(&profile_item);
-		obs_data_item_release(&profile_item);
-
-		// Find the vaapi_profile integer based on codec type and "profile" string.
-		int vaapi_profile;
-		const char *codec = obs_get_encoder_codec(encoder_type);
-		if (strcmp(codec, "h264") == 0) {
-			if (astrcmpi(profile_str, h264_main) == 0) {
-				vaapi_profile = AV_PROFILE_H264_MAIN;
-			} else if (astrcmpi(profile_str, h264_high) == 0) {
-				vaapi_profile = AV_PROFILE_H264_HIGH;
-			} else if (astrcmpi(profile_str, h264_cb) == 0) {
-				vaapi_profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
-			} else {
-				blog(LOG_WARNING, "Unsupported H264 profile '%s', setting to Main profile",
-				     profile_str);
-				vaapi_profile = AV_PROFILE_H264_MAIN;
-			}
-		} else if (strcmp(codec, "hevc") == 0) {
-			if (astrcmpi(profile_str, hevc_main) == 0) {
-				vaapi_profile = AV_PROFILE_HEVC_MAIN;
-			} else if (astrcmpi(profile_str, hevc_main10) == 0) {
-				vaapi_profile = AV_PROFILE_HEVC_MAIN_10;
-			} else {
-				blog(LOG_WARNING, "Unsupported HEVC profile '%s', setting to Main profile",
-				     profile_str);
-				vaapi_profile = AV_PROFILE_HEVC_MAIN;
-			}
-		} else if (strcmp(codec, "av1") == 0) {
-			if (astrcmpi(profile_str, av1_main) == 0) {
-				vaapi_profile = AV_PROFILE_AV1_MAIN;
-			} else {
-				blog(LOG_WARNING, "Unsupported AV1 profile '%s', setting to Main profile", profile_str);
-				vaapi_profile = AV_PROFILE_AV1_MAIN;
-			}
-		} else {
-			vaapi_profile = AV_PROFILE_UNKNOWN;
-			blog(LOG_WARNING, "Unsupported codec '%s', setting profile to unknown", codec);
-		}
-		obs_data_set_int(encoder_settings, "profile", vaapi_profile);
-	}
-	obs_data_set_bool(encoder_settings, "disable_scenecut", true);
-
-	/* Single-PC Esports Enhanced Broadcasting optimization:
-	 * Eliminate CUDA shader contention (Look-ahead, Psycho Visual Tuning on secondary
-	 * renditions) and halve secondary NVENC silicon load (Single-Pass + P4 cap) while
-	 * keeping track 0 (main rendition) crisp and fully compliant with Twitch ingest. */
-	if (strstr(encoder_type, "nvenc")) {
-		obs_data_set_bool(encoder_settings, "lookahead", false);
-		if (encoder_index > 0) {
-			obs_data_set_bool(encoder_settings, "psycho_aq", false);
-			obs_data_set_string(encoder_settings, "multipass", "disabled");
-			const char *preset = obs_data_get_string(encoder_settings, "preset2");
-			if (preset && (astrcmpi(preset, "p5") == 0 || astrcmpi(preset, "p6") == 0 ||
-				       astrcmpi(preset, "p7") == 0)) {
-				obs_data_set_string(encoder_settings, "preset2", "p4");
-			}
-		} else {
-			const char *mp = obs_data_get_string(encoder_settings, "multipass");
-			if (mp && astrcmpi(mp, "fullres") == 0) {
-				obs_data_set_string(encoder_settings, "multipass", "qres");
-			}
-		}
+	OBSDataAutoRelease encoder_settings = build_base_settings();
+	const bool applied_nvenc = apply_lightweight_nvenc_overrides(encoder_settings, encoder_type, encoder_index,
+								     encoder_config, lightweight_config);
+	if (applied_nvenc) {
+		overrides_applied = true;
 	}
 
 	OBSEncoderAutoRelease video_encoder =
 		obs_video_encoder_create(encoder_type, name_buffer, encoder_settings, nullptr);
+	if (!video_encoder && applied_nvenc) {
+		blog(LOG_WARNING,
+		     "MultitrackVideoOutput: Failed to create encoder '%s' with lightweight settings, falling back to platform defaults",
+		     name_buffer->array);
+		OBSDataAutoRelease fallback_settings = build_base_settings();
+		video_encoder = obs_video_encoder_create(encoder_type, name_buffer, fallback_settings, nullptr);
+	}
 	if (!video_encoder) {
 		blog(LOG_ERROR, "Failed to create video encoder '%s'", name_buffer->array);
 		throw MultitrackVideoError::warning(
@@ -343,7 +475,8 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 			QTStr("FailedToStartStream.FailedToGetOBSVideoInfo").arg(name_buffer->array, encoder_type));
 	}
 
-	adjust_video_encoder_scaling(ovi, video_encoder, encoder_config, encoder_index);
+	adjust_video_encoder_scaling(ovi, video_encoder, encoder_config, encoder_index, lightweight_config,
+				     overrides_applied);
 	adjust_encoder_frame_rate_divisor(ovi, video_encoder, encoder_config, encoder_index);
 
 	return video_encoder;
@@ -372,7 +505,8 @@ static OBSOutputs SetupOBSOutput(QWidget *parent, const QString &multitrack_vide
 				 std::shared_ptr<obs_encoder_group_t> &video_encoder_group,
 				 const char *audio_encoder_id, size_t main_audio_mixer,
 				 std::optional<size_t> vod_track_mixer,
-				 const std::vector<OBSCanvasAutoRelease> &canvases);
+				 const std::vector<OBSCanvasAutoRelease> &canvases,
+				 const MultitrackVideoLightweightConfig &lightweight_config, bool &overrides_applied);
 static void SetupSignalHandlers(bool recording, MultitrackVideoOutput *self, obs_output_t *output, OBSSignal &start,
 				OBSSignal &stop);
 
@@ -381,7 +515,8 @@ void MultitrackVideoOutput::PrepareStreaming(
 	const QString &stream_key, const char *audio_encoder_id, std::optional<uint32_t> maximum_aggregate_bitrate,
 	std::optional<uint32_t> maximum_video_tracks, std::optional<std::string> custom_config,
 	obs_data_t *dump_stream_to_file_config, size_t main_audio_mixer, std::optional<size_t> vod_track_mixer,
-	std::optional<bool> use_rtmps, std::optional<QString> extra_canvas)
+	std::optional<bool> use_rtmps, std::optional<QString> extra_canvas,
+	const MultitrackVideoLightweightConfig &lightweight_config)
 {
 	{
 		const std::lock_guard<std::mutex> current_lock{current_mutex};
@@ -500,14 +635,20 @@ void MultitrackVideoOutput::PrepareStreaming(
 
 	std::vector<OBSEncoderAutoRelease> audio_encoders;
 	std::shared_ptr<obs_encoder_group_t> video_encoder_group;
+	bool overrides_applied = false;
 	auto outputs = SetupOBSOutput(parent, multitrack_video_name, dump_stream_to_file_config, output_config,
 				      audio_encoders, video_encoder_group, audio_encoder_id, main_audio_mixer,
-				      vod_track_mixer, canvases);
+				      vod_track_mixer, canvases, lightweight_config, overrides_applied);
 	auto output = std::move(outputs.output);
 	auto recording_output = std::move(outputs.recording_output);
 	if (!output) {
 		throw MultitrackVideoError::warning(
 			QTStr("FailedToStartStream.FallbackToDefault").arg(multitrack_video_name));
+	}
+
+	std::shared_ptr<const GoLiveApi::Config> fallback_config;
+	if (overrides_applied) {
+		fallback_config = std::make_shared<GoLiveApi::Config>(output_config);
 	}
 
 	auto multitrack_video_service = create_service(service_config, rtmp_url, stream_key, use_rtmps);
@@ -558,6 +699,7 @@ void MultitrackVideoOutput::PrepareStreaming(
 				std::move(start_recording),
 				std::move(stop_recording),
 				std::move(recording_canvases),
+				nullptr,
 			});
 		}
 	}
@@ -571,6 +713,7 @@ void MultitrackVideoOutput::PrepareStreaming(
 		std::move(start_streaming),
 		std::move(stop_streaming),
 		std::move(canvases),
+		std::move(fallback_config),
 	});
 }
 
@@ -628,7 +771,8 @@ void MultitrackVideoOutput::StopStreaming()
 static bool create_video_encoders(const GoLiveApi::Config &go_live_config,
 				  std::shared_ptr<obs_encoder_group_t> &video_encoder_group, obs_output_t *output,
 				  obs_output_t *recording_output, json &bitrate_interpolation_array,
-				  const std::vector<OBSCanvasAutoRelease> &canvases)
+				  const std::vector<OBSCanvasAutoRelease> &canvases,
+				  const MultitrackVideoLightweightConfig &lightweight_config, bool &overrides_applied)
 {
 	DStr video_encoder_name_buffer;
 	if (go_live_config.encoder_configurations.empty()) {
@@ -651,7 +795,8 @@ static bool create_video_encoders(const GoLiveApi::Config &go_live_config,
 		}
 
 		auto &canvas = canvases[config.canvas_index];
-		auto encoder = create_video_encoder(video_encoder_name_buffer, i, config, canvas);
+		auto encoder = create_video_encoder(video_encoder_name_buffer, i, config, canvas, lightweight_config,
+						    overrides_applied);
 		if (!encoder) {
 			return false;
 		}
@@ -674,6 +819,41 @@ static bool create_video_encoders(const GoLiveApi::Config &go_live_config,
 	}
 
 	video_encoder_group = encoder_group;
+	return true;
+}
+
+bool MultitrackVideoOutput::RevertToPlatformEncoderSettings()
+{
+	const std::lock_guard current_lock{current_mutex};
+	const std::lock_guard current_stream_dump_lock{current_stream_dump_mutex};
+
+	if (!current || !current->fallback_config_) {
+		return false;
+	}
+
+	auto fallback_cfg = std::move(current->fallback_config_);
+	obs_output_t *dump_output = current_stream_dump ? current_stream_dump->output_.Get() : nullptr;
+
+	std::shared_ptr<obs_encoder_group_t> new_group;
+	json dummy_interpolation = json::array();
+	bool dummy_applied = false;
+	try {
+		if (!create_video_encoders(*fallback_cfg, new_group, current->output_, dump_output, dummy_interpolation,
+					   current->canvases, MultitrackVideoLightweightConfig{}, dummy_applied)) {
+			return false;
+		}
+	} catch (const std::exception &e) {
+		blog(LOG_WARNING, "MultitrackVideoOutput: Failed to restore platform encoder settings: %s", e.what());
+		return false;
+	} catch (...) {
+		blog(LOG_WARNING, "MultitrackVideoOutput: Failed to restore platform encoder settings");
+		return false;
+	}
+
+	current->video_encoder_group_ = std::move(new_group);
+	if (current_stream_dump) {
+		current_stream_dump->video_encoder_group_ = current->video_encoder_group_;
+	}
 	return true;
 }
 
@@ -838,7 +1018,8 @@ static OBSOutputs SetupOBSOutput(QWidget *parent, const QString &multitrack_vide
 				 std::shared_ptr<obs_encoder_group_t> &video_encoder_group,
 				 const char *audio_encoder_id, size_t main_audio_mixer,
 				 std::optional<size_t> vod_track_mixer,
-				 const std::vector<OBSCanvasAutoRelease> &canvases)
+				 const std::vector<OBSCanvasAutoRelease> &canvases,
+				 const MultitrackVideoLightweightConfig &lightweight_config, bool &overrides_applied)
 {
 	auto output = create_output();
 	OBSOutputAutoRelease recording_output;
@@ -848,7 +1029,7 @@ static OBSOutputs SetupOBSOutput(QWidget *parent, const QString &multitrack_vide
 
 	json bitrate_interpolation_array = json::array();
 	if (!create_video_encoders(go_live_config, video_encoder_group, output, recording_output,
-				   bitrate_interpolation_array, canvases)) {
+				   bitrate_interpolation_array, canvases, lightweight_config, overrides_applied)) {
 		return {nullptr, nullptr};
 	}
 

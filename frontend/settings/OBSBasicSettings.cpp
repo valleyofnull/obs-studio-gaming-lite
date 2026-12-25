@@ -420,6 +420,11 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->multitrackVideoConfigOverrideEnable,        CHECK_CHANGED,  STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoConfigOverride,              TEXT_CHANGED,   STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoAdditionalCanvas,            COMBO_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoLightweightEncoding,         CHECK_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoLightweightPreset,           COMBO_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoLightweightMultipass,        COMBO_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoLightweightSecondary,        COMBO_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoLightweightCuda,             COMBO_CHANGED,   STREAM1_CHANGED);
 	HookWidget(ui->outputMode,           COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutputPath,     EDIT_CHANGED,   OUTPUTS_CHANGED);
 	HookWidget(ui->simpleNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
@@ -5862,6 +5867,18 @@ void OBSBasicSettings::UpdateMultitrackVideo()
 	ui->multitrackVideoMaximumVideoTracks->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked() &&
 							  !ui->multitrackVideoMaximumVideoTracksAuto->isChecked());
 	ui->multitrackVideoAdditionalCanvas->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
+
+	bool mtv_on = toggle_available && ui->enableMultitrackVideo->isChecked();
+	bool lw_on = mtv_on && ui->multitrackVideoLightweightEncoding->isChecked();
+	ui->multitrackVideoLightweightEncoding->setEnabled(mtv_on);
+	ui->multitrackVideoLightweightPresetLabel->setEnabled(lw_on);
+	ui->multitrackVideoLightweightPreset->setEnabled(lw_on);
+	ui->multitrackVideoLightweightMultipassLabel->setEnabled(lw_on);
+	ui->multitrackVideoLightweightMultipass->setEnabled(lw_on);
+	ui->multitrackVideoLightweightSecondaryLabel->setEnabled(lw_on);
+	ui->multitrackVideoLightweightSecondary->setEnabled(lw_on);
+	ui->multitrackVideoLightweightCudaLabel->setEnabled(lw_on);
+	ui->multitrackVideoLightweightCuda->setEnabled(lw_on);
 
 	ui->multitrackVideoStreamDumpEnable->setVisible(available && IsCustomService());
 	ui->multitrackVideoConfigOverrideEnable->setVisible(available && IsCustomService());

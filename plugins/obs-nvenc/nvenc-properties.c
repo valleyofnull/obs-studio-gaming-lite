@@ -47,13 +47,13 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "bf", caps->bframes > 0 ? 2 : 0);
 
 	obs_data_set_default_string(settings, "rate_control", "cbr");
-	obs_data_set_default_string(settings, "preset", "p5");
+	obs_data_set_default_string(settings, "preset", "p4");
 	obs_data_set_default_string(settings, "multipass", "qres");
 	obs_data_set_default_string(settings, "tune", "hq");
 	obs_data_set_default_string(settings, "profile", codec != CODEC_H264 ? "main" : "high");
 
 	obs_data_set_default_bool(settings, "adaptive_quantization", true);
-	obs_data_set_default_bool(settings, "lookahead", caps->lookahead);
+	obs_data_set_default_bool(settings, "lookahead", false);
 
 	/* Hidden options */
 	obs_data_set_default_bool(settings, "repeat_headers", false);

@@ -517,6 +517,23 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 
 	auto stream_dump_config = GenerateMultitrackVideoStreamDumpConfig();
 
+	MultitrackVideoLightweightConfig lightweight_config;
+	lightweight_config.enabled = config_get_bool(main->Config(), "Stream1", "MultitrackVideoLightweightEncoding");
+	if (const char *v = config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightPreset"); v && *v) {
+		lightweight_config.main_preset = v;
+	}
+	if (const char *v = config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightMultipass");
+	    v && *v) {
+		lightweight_config.main_multipass = v;
+	}
+	if (const char *v = config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightSecondary");
+	    v && *v) {
+		lightweight_config.secondary_profile = v;
+	}
+	if (const char *v = config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightCuda"); v && *v) {
+		lightweight_config.cuda_mode = v;
+	}
+
 	auto continue_on_main_thread = [&, start_streaming_guard, service = OBSService{service},
 					continuation =
 						std::move(continuation)](std::optional<MultitrackVideoError> error) {
@@ -555,8 +572,8 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 			multitrackVideo->PrepareStreaming(main, service_name.c_str(), service, custom_rtmp_url, key,
 							  audio_encoder_id.c_str(), maximum_aggregate_bitrate,
 							  maximum_video_tracks, custom_config, stream_dump_config,
-							  main_audio_mixer, vod_track_mixer, use_rtmps,
-							  extraCanvasUUID);
+							  main_audio_mixer, vod_track_mixer, use_rtmps, extraCanvasUUID,
+							  lightweight_config);
 		} catch (const MultitrackVideoError &error_) {
 			error.emplace(error_);
 		}

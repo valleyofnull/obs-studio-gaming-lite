@@ -12,6 +12,18 @@
 class QString;
 class QWidget;
 
+namespace GoLiveApi {
+struct Config;
+}
+
+struct MultitrackVideoLightweightConfig {
+	bool enabled = false;
+	std::string main_preset = "p4";
+	std::string main_multipass = "qres";
+	std::string secondary_profile = "balanced";
+	std::string cuda_mode = "aq_main_only";
+};
+
 void StreamStartHandler(void *arg, calldata_t *);
 void StreamStopHandler(void *arg, calldata_t *data);
 
@@ -26,7 +38,9 @@ public:
 			      std::optional<uint32_t> maximum_video_tracks, std::optional<std::string> custom_config,
 			      obs_data_t *dump_stream_to_file_config, size_t main_audio_mixer,
 			      std::optional<size_t> vod_track_mixer, std::optional<bool> use_rtmps,
-			      std::optional<QString> extra_canvas);
+			      std::optional<QString> extra_canvas,
+			      const MultitrackVideoLightweightConfig &lightweight_config = {});
+	bool RevertToPlatformEncoderSettings();
 	signal_handler_t *StreamingSignalHandler();
 	void StartedStreaming();
 	void StopStreaming();
@@ -47,6 +61,7 @@ private:
 		OBSServiceAutoRelease multitrack_video_service_;
 		OBSSignal start_signal, stop_signal;
 		std::vector<OBSCanvasAutoRelease> canvases;
+		std::shared_ptr<const GoLiveApi::Config> fallback_config_;
 	};
 
 	std::optional<OBSOutputObjects> take_current();

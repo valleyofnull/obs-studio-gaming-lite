@@ -632,6 +632,11 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_bool(activeConfiguration, "Stream1", "EnableMultitrackVideo", false);
 	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoMaximumAggregateBitrateAuto", true);
 	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoMaximumVideoTracksAuto", true);
+	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoLightweightEncoding", false);
+	config_set_default_string(activeConfiguration, "Stream1", "MultitrackVideoLightweightPreset", "p4");
+	config_set_default_string(activeConfiguration, "Stream1", "MultitrackVideoLightweightMultipass", "qres");
+	config_set_default_string(activeConfiguration, "Stream1", "MultitrackVideoLightweightSecondary", "balanced");
+	config_set_default_string(activeConfiguration, "Stream1", "MultitrackVideoLightweightCuda", "aq_main_only");
 
 	config_set_default_string(activeConfiguration, "SimpleOutput", "FilePath", GetDefaultVideoSavePath().c_str());
 	config_set_default_string(activeConfiguration, "SimpleOutput", "RecFormat2", DEFAULT_CONTAINER);
@@ -639,7 +644,7 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_uint(activeConfiguration, "SimpleOutput", "ABitrate", 160);
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "UseAdvanced", false);
 	config_set_default_string(activeConfiguration, "SimpleOutput", "Preset", "veryfast");
-	config_set_default_string(activeConfiguration, "SimpleOutput", "NVENCPreset2", "p5");
+	config_set_default_string(activeConfiguration, "SimpleOutput", "NVENCPreset2", "p4");
 	config_set_default_string(activeConfiguration, "SimpleOutput", "RecQuality", "Stream");
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "RecRB", false);
 	config_set_default_int(activeConfiguration, "SimpleOutput", "RecRBTime", 20);

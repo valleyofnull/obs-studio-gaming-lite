@@ -765,6 +765,15 @@ bool AdvancedOutput::StartStreaming(obs_service_t *service)
 		return true;
 	}
 
+	if (multitrackVideo && multitrackVideoActive && multitrackVideo->RevertToPlatformEncoderSettings()) {
+		blog(LOG_WARNING,
+		     "MultitrackVideoOutput: Stream failed to start with lightweight encoding settings, retrying with platform defaults");
+		if (obs_output_start(streamOutput)) {
+			multitrackVideo->StartedStreaming();
+			return true;
+		}
+	}
+
 	if (multitrackVideo && multitrackVideoActive) {
 		multitrackVideoActive = false;
 	}

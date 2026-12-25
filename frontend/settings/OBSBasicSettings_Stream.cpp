@@ -120,6 +120,38 @@ void OBSBasicSettings::InitStreamPage()
 		&OBSBasicSettings::UpdateMultitrackVideo);
 	connect(ui->multitrackVideoConfigOverrideEnable, &QCheckBox::toggled, this,
 		&OBSBasicSettings::UpdateMultitrackVideo);
+	connect(ui->multitrackVideoLightweightEncoding, &QCheckBox::toggled, this,
+		&OBSBasicSettings::UpdateMultitrackVideo);
+
+	ui->multitrackVideoLightweightPreset->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightPreset.P4"), "p4");
+	ui->multitrackVideoLightweightPreset->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightPreset.P5"), "p5");
+	ui->multitrackVideoLightweightPreset->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightPreset.P3"), "p3");
+	ui->multitrackVideoLightweightPreset->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightPreset.Auto"), "auto");
+
+	ui->multitrackVideoLightweightMultipass->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightMultipass.QRes"), "qres");
+	ui->multitrackVideoLightweightMultipass->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightMultipass.Disabled"), "disabled");
+	ui->multitrackVideoLightweightMultipass->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightMultipass.Auto"), "auto");
+
+	ui->multitrackVideoLightweightSecondary->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightSecondary.Balanced"), "balanced");
+	ui->multitrackVideoLightweightSecondary->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightSecondary.Esport"), "esport");
+	ui->multitrackVideoLightweightSecondary->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightSecondary.Auto"), "auto");
+
+	ui->multitrackVideoLightweightCuda->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightCuda.AQMainOnly"), "aq_main_only");
+	ui->multitrackVideoLightweightCuda->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightCuda.DisableAll"), "disable_all");
+	ui->multitrackVideoLightweightCuda->addItem(
+		QTStr("Basic.Settings.Stream.MultitrackVideoLightweightCuda.Auto"), "auto");
 }
 
 void OBSBasicSettings::LoadStream1Settings()
@@ -249,6 +281,22 @@ void OBSBasicSettings::LoadStream1Settings()
 			ui->multitrackVideoAdditionalCanvas->setCurrentIndex(idx);
 		}
 	}
+
+	ui->multitrackVideoLightweightEncoding->setChecked(
+		config_get_bool(main->Config(), "Stream1", "MultitrackVideoLightweightEncoding"));
+
+	auto selectComboByData = [](QComboBox *combo, const char *val) {
+		int idx = val ? combo->findData(QString::fromUtf8(val)) : -1;
+		combo->setCurrentIndex(idx >= 0 ? idx : 0);
+	};
+	selectComboByData(ui->multitrackVideoLightweightPreset,
+			  config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightPreset"));
+	selectComboByData(ui->multitrackVideoLightweightMultipass,
+			  config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightMultipass"));
+	selectComboByData(ui->multitrackVideoLightweightSecondary,
+			  config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightSecondary"));
+	selectComboByData(ui->multitrackVideoLightweightCuda,
+			  config_get_string(main->Config(), "Stream1", "MultitrackVideoLightweightCuda"));
 
 	UpdateServerList();
 
@@ -428,6 +476,11 @@ void OBSBasicSettings::SaveStream1Settings()
 	SaveCheckBox(ui->multitrackVideoConfigOverrideEnable, "Stream1", "MultitrackVideoConfigOverrideEnabled");
 	SaveText(ui->multitrackVideoConfigOverride, "Stream1", "MultitrackVideoConfigOverride");
 	SaveComboData(ui->multitrackVideoAdditionalCanvas, "Stream1", "MultitrackExtraCanvas");
+	SaveCheckBox(ui->multitrackVideoLightweightEncoding, "Stream1", "MultitrackVideoLightweightEncoding");
+	SaveComboData(ui->multitrackVideoLightweightPreset, "Stream1", "MultitrackVideoLightweightPreset");
+	SaveComboData(ui->multitrackVideoLightweightMultipass, "Stream1", "MultitrackVideoLightweightMultipass");
+	SaveComboData(ui->multitrackVideoLightweightSecondary, "Stream1", "MultitrackVideoLightweightSecondary");
+	SaveComboData(ui->multitrackVideoLightweightCuda, "Stream1", "MultitrackVideoLightweightCuda");
 
 	if (oldMultitrackVideoSetting != ui->enableMultitrackVideo->isChecked() ||
 	    oldWHIPSimulcastTotalLayers != ui->whipSimulcastTotalLayers->value()) {

@@ -2023,7 +2023,73 @@
                      </property>
                     </widget>
                    </item>
-                   <item row="4" column="0">
+                   <item row="4" column="1">
+                    <widget class="QCheckBox" name="multitrackVideoLightweightEncoding">
+                     <property name="text">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightEncoding</string>
+                     </property>
+                     <property name="toolTip">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightEncoding.ToolTip</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="5" column="0">
+                    <widget class="QLabel" name="multitrackVideoLightweightPresetLabel">
+                     <property name="text">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightPreset</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="5" column="1">
+                    <widget class="QComboBox" name="multitrackVideoLightweightPreset">
+                     <property name="toolTip">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightPreset.ToolTip</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="6" column="0">
+                    <widget class="QLabel" name="multitrackVideoLightweightMultipassLabel">
+                     <property name="text">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightMultipass</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="6" column="1">
+                    <widget class="QComboBox" name="multitrackVideoLightweightMultipass">
+                     <property name="toolTip">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightMultipass.ToolTip</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="7" column="0">
+                    <widget class="QLabel" name="multitrackVideoLightweightSecondaryLabel">
+                     <property name="text">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightSecondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="7" column="1">
+                    <widget class="QComboBox" name="multitrackVideoLightweightSecondary">
+                     <property name="toolTip">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightSecondary.ToolTip</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="8" column="0">
+                    <widget class="QLabel" name="multitrackVideoLightweightCudaLabel">
+                     <property name="text">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightCuda</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="8" column="1">
+                    <widget class="QComboBox" name="multitrackVideoLightweightCuda">
+                     <property name="toolTip">
+                      <string>Basic.Settings.Stream.MultitrackVideoLightweightCuda.ToolTip</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="9" column="0">
                     <spacer name="horizontalSpacer_32">
                      <property name="orientation">
                       <enum>Qt::Orientation::Horizontal</enum>
@@ -2039,28 +2105,28 @@
                      </property>
                     </spacer>
                    </item>
-                   <item row="4" column="1">
+                   <item row="9" column="1">
                     <widget class="QCheckBox" name="multitrackVideoStreamDumpEnable">
                      <property name="text">
                       <string>Basic.Settings.Stream.MultitrackVideoStreamDumpEnable</string>
                      </property>
                     </widget>
                    </item>
-                   <item row="5" column="1">
+                   <item row="10" column="1">
                     <widget class="QCheckBox" name="multitrackVideoConfigOverrideEnable">
                      <property name="text">
                       <string>Basic.Settings.Stream.MultitrackVideoConfigOverrideEnable</string>
                      </property>
                     </widget>
                    </item>
-                   <item row="6" column="0">
+                   <item row="11" column="0">
                     <widget class="QLabel" name="multitrackVideoConfigOverrideLabel">
                      <property name="text">
                       <string>Basic.Settings.Stream.MultitrackVideoConfigOverride</string>
                      </property>
                     </widget>
                    </item>
-                   <item row="6" column="1">
+                   <item row="11" column="1">
                     <widget class="QPlainTextEdit" name="multitrackVideoConfigOverride">
                      <property name="sizePolicy">
                       <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
