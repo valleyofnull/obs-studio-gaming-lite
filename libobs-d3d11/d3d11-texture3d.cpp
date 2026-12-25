@@ -43,6 +43,32 @@ void gs_texture_3d::InitSRD(std::vector<D3D11_SUBRESOURCE_DATA> &srd)
 	}
 }
 
+void gs_texture_3d::InitSRDDirect(std::vector<D3D11_SUBRESOURCE_DATA> &outSrd, const uint8_t *const *srcData)
+{
+	uint32_t rowSizeBits = width * gs_get_format_bpp(format);
+	uint32_t sliceSizeBytes = height * rowSizeBits / 8;
+	uint32_t actual_levels = levels;
+
+	if (!actual_levels) {
+		actual_levels = gs_get_total_levels(width, height, depth);
+	}
+
+	uint32_t newRowSize = rowSizeBits / 8;
+	uint32_t newSlizeSize = sliceSizeBytes;
+	outSrd.reserve(actual_levels);
+
+	for (uint32_t level = 0; level < actual_levels; ++level) {
+		D3D11_SUBRESOURCE_DATA newSRD;
+		newSRD.pSysMem = srcData[level];
+		newSRD.SysMemPitch = newRowSize;
+		newSRD.SysMemSlicePitch = newSlizeSize;
+		outSrd.push_back(newSRD);
+
+		newRowSize /= 2;
+		newSlizeSize /= 4;
+	}
+}
+
 void gs_texture_3d::BackupTexture(const uint8_t *const *data)
 {
 	this->data.resize(levels);
@@ -115,12 +141,20 @@ void gs_texture_3d::InitTexture(const uint8_t *const *data)
 		td.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
 	}
 
+	std::vector<D3D11_SUBRESOURCE_DATA> tempSrd;
+	const D3D11_SUBRESOURCE_DATA *initData = NULL;
 	if (data) {
-		BackupTexture(data);
-		InitSRD(srd);
+		if (isDynamic || (flags & GS_NO_RAM_BACKUP) != 0) {
+			InitSRDDirect(tempSrd, data);
+			initData = tempSrd.data();
+		} else {
+			BackupTexture(data);
+			InitSRD(srd);
+			initData = srd.data();
+		}
 	}
 
-	hr = device->device->CreateTexture3D(&td, data ? srd.data() : NULL, texture.Assign());
+	hr = device->device->CreateTexture3D(&td, initData, texture.Assign());
 	if (FAILED(hr)) {
 		throw HRError("Failed to create 3D texture", hr);
 	}

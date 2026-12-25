@@ -230,14 +230,13 @@ bool gs_technique_begin_pass_by_name(gs_technique_t *tech, const char *name)
 static inline void clear_tex_params(pass_shaderparam_array_t *in_params)
 {
 	struct pass_shaderparam *params = in_params->array;
+	static const struct gs_shader_texture null_tex = {NULL, false};
 
 	for (size_t i = 0; i < in_params->num; i++) {
 		struct pass_shaderparam *param = params + i;
-		struct gs_shader_param_info info;
 
-		gs_shader_get_param_info(param->sparam, &info);
-		if (info.type == GS_SHADER_PARAM_TEXTURE)
-			gs_shader_set_texture(param->sparam, NULL);
+		if (param->eparam->type == GS_SHADER_PARAM_TEXTURE)
+			gs_shader_set_val(param->sparam, &null_tex, sizeof(null_tex));
 	}
 }
 
@@ -472,7 +471,7 @@ void gs_effect_set_color(gs_eparam_t *param, uint32_t argb)
 
 void gs_effect_set_texture(gs_eparam_t *param, gs_texture_t *val)
 {
-	struct gs_shader_texture shader_tex;
+	struct gs_shader_texture shader_tex = {0};
 	shader_tex.tex = val;
 	shader_tex.srgb = false;
 	effect_setval_inline(param, &shader_tex, sizeof(shader_tex));
@@ -480,7 +479,7 @@ void gs_effect_set_texture(gs_eparam_t *param, gs_texture_t *val)
 
 void gs_effect_set_texture_srgb(gs_eparam_t *param, gs_texture_t *val)
 {
-	struct gs_shader_texture shader_tex;
+	struct gs_shader_texture shader_tex = {0};
 	shader_tex.tex = val;
 	shader_tex.srgb = true;
 	effect_setval_inline(param, &shader_tex, sizeof(shader_tex));

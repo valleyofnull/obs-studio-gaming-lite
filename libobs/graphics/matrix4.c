@@ -57,8 +57,20 @@ void matrix4_from_axisang(struct matrix4 *dst, const struct axisang *aa)
 	matrix4_from_quat(dst, &q);
 }
 
+#ifndef NO_INTRINSICS
+static inline __m128 matrix4_mul_row(__m128 r, __m128 b0, __m128 b1, __m128 b2, __m128 b3)
+{
+	__m128 t0 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 0, 0, 0)), b0);
+	__m128 t1 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1)), b1);
+	__m128 t2 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2)), b2);
+	__m128 t3 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(3, 3, 3, 3)), b3);
+	return _mm_add_ps(_mm_add_ps(t0, t1), _mm_add_ps(t2, t3));
+}
+#endif
+
 void matrix4_mul(struct matrix4 *dst, const struct matrix4 *m1, const struct matrix4 *m2)
 {
+#ifdef NO_INTRINSICS
 	struct matrix4 transposed;
 	struct matrix4 out;
 
@@ -82,10 +94,27 @@ void matrix4_mul(struct matrix4 *dst, const struct matrix4 *m1, const struct mat
 	out.t.w = vec4_dot(&m1->t, &transposed.t);
 
 	matrix4_copy(dst, &out);
+#else
+	const __m128 b0 = m2->x.m;
+	const __m128 b1 = m2->y.m;
+	const __m128 b2 = m2->z.m;
+	const __m128 b3 = m2->t.m;
+
+	const __m128 r0 = matrix4_mul_row(m1->x.m, b0, b1, b2, b3);
+	const __m128 r1 = matrix4_mul_row(m1->y.m, b0, b1, b2, b3);
+	const __m128 r2 = matrix4_mul_row(m1->z.m, b0, b1, b2, b3);
+	const __m128 r3 = matrix4_mul_row(m1->t.m, b0, b1, b2, b3);
+
+	dst->x.m = r0;
+	dst->y.m = r1;
+	dst->z.m = r2;
+	dst->t.m = r3;
+#endif
 }
 
 void matrix4_mul_4x3_only(struct matrix4 *dst, const struct matrix4 *m1, const struct matrix4 *m2)
 {
+#ifdef NO_INTRINSICS
 	struct matrix4 transposed;
 	struct vec4 x;
 	struct vec4 y;
@@ -110,6 +139,21 @@ void matrix4_mul_4x3_only(struct matrix4 *dst, const struct matrix4 *m1, const s
 	vec4_copy(&dst->y, &y);
 	vec4_copy(&dst->z, &z);
 	vec4_copy(&dst->t, &m2->t);
+#else
+	const __m128 b0 = m2->x.m;
+	const __m128 b1 = m2->y.m;
+	const __m128 b2 = m2->z.m;
+	const __m128 b3 = m2->t.m;
+
+	const __m128 r0 = matrix4_mul_row(m1->x.m, b0, b1, b2, b3);
+	const __m128 r1 = matrix4_mul_row(m1->y.m, b0, b1, b2, b3);
+	const __m128 r2 = matrix4_mul_row(m1->z.m, b0, b1, b2, b3);
+
+	dst->x.m = r0;
+	dst->y.m = r1;
+	dst->z.m = r2;
+	dst->t.m = b3;
+#endif
 }
 
 static inline void get_3x3_submatrix(float *dst, const struct matrix4 *m, int i, int j)

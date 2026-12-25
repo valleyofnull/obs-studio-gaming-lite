@@ -381,7 +381,7 @@ struct gs_vertex_buffer : gs_obj {
 	size_t numVerts;
 	std::vector<size_t> uvSizes;
 
-	void FlushBuffer(ID3D11Buffer *buffer, void *array, size_t elementSize);
+	void FlushBuffer(ID3D11Buffer *buffer, void *array, size_t elementSize, size_t count);
 
 	UINT MakeBufferList(gs_vertex_shader *shader, ID3D11Buffer **buffers, uint32_t *strides);
 
@@ -496,6 +496,7 @@ struct gs_texture_2d : gs_texture {
 	ComPtr<ID3D11RenderTargetView> renderTarget[6];
 	ComPtr<ID3D11RenderTargetView> renderTargetLinear[6];
 	ComPtr<IDXGISurface1> gdiSurface;
+	ComPtr<IDXGIKeyedMutex> keyedMutex;
 
 	uint32_t width = 0, height = 0;
 	uint32_t flags = 0;
@@ -519,6 +520,7 @@ struct gs_texture_2d : gs_texture {
 	D3D11_TEXTURE2D_DESC td = {};
 
 	void InitSRD(std::vector<D3D11_SUBRESOURCE_DATA> &srd);
+	void InitSRDDirect(std::vector<D3D11_SUBRESOURCE_DATA> &srd, const uint8_t *const *srcData);
 	void InitTexture(const uint8_t *const *data);
 	void InitResourceView();
 	void InitRenderTargets();
@@ -540,6 +542,7 @@ struct gs_texture_2d : gs_texture {
 			rt.Release();
 		}
 		gdiSurface.Release();
+		keyedMutex.Release();
 		shaderRes.Release();
 		shaderResLinear.Release();
 	}
@@ -576,6 +579,7 @@ struct gs_texture_3d : gs_texture {
 	D3D11_TEXTURE3D_DESC td = {};
 
 	void InitSRD(std::vector<D3D11_SUBRESOURCE_DATA> &srd);
+	void InitSRDDirect(std::vector<D3D11_SUBRESOURCE_DATA> &srd, const uint8_t *const *srcData);
 	void InitTexture(const uint8_t *const *data);
 	void InitResourceView();
 	void BackupTexture(const uint8_t *const *data);
@@ -687,8 +691,11 @@ struct gs_shader : gs_obj {
 
 	D3D11_BUFFER_DESC bd = {};
 	std::vector<uint8_t> data;
+	std::vector<uint8_t> constData;
+	std::vector<size_t> textureParamIndices;
+	bool constantsDirty = true;
 
-	inline void UpdateParam(std::vector<uint8_t> &constData, gs_shader_param &param, bool &upload);
+	inline void UpdateParam(gs_shader_param &param, bool &upload);
 	void UploadParams();
 
 	void BuildConstantBuffer();
@@ -816,6 +823,7 @@ struct gs_swap_chain : gs_obj {
 	gs_zstencil_buffer zs;
 	ComPtr<IDXGISwapChain> swap;
 	HANDLE hWaitable = NULL;
+	bool occluded = false;
 
 	void InitTarget(uint32_t cx, uint32_t cy);
 	void InitZStencilBuffer(uint32_t cx, uint32_t cy);
@@ -972,6 +980,8 @@ struct gs_device {
 	bool nv12Supported = false;
 	bool p010Supported = false;
 	bool fastClearSupported = false;
+	bool hagsEnabled = false;
+	UINT vendorId = 0;
 
 	gs_texture_2d *curRenderTarget = nullptr;
 	gs_zstencil_buffer *curZStencilBuffer = nullptr;
@@ -986,6 +996,21 @@ struct gs_device {
 	gs_vertex_shader *curVertexShader = nullptr;
 	gs_pixel_shader *curPixelShader = nullptr;
 	gs_swap_chain *curSwapChain = nullptr;
+
+	ID3D11VertexShader *boundVertexShader = nullptr;
+	ID3D11InputLayout *boundInputLayout = nullptr;
+	ID3D11Buffer *boundVSConstBuf = nullptr;
+	ID3D11PixelShader *boundPixelShader = nullptr;
+	ID3D11Buffer *boundPSConstBuf = nullptr;
+	ID3D11RenderTargetView *boundRTV = nullptr;
+	ID3D11DepthStencilView *boundDSV = nullptr;
+	ID3D11ShaderResourceView *boundSRVs[GS_MAX_TEXTURES] = {};
+	ID3D11Resource *boundSRVResources[GS_MAX_TEXTURES] = {};
+	ID3D11SamplerState *boundSamplers[GS_MAX_TEXTURES] = {};
+	bool pixelShaderSamplersDirty = false;
+	bool viewportValid = false;
+	bool scissorRectValid = false;
+	D3D11_RECT curScissorRect = {};
 
 	gs_vertex_buffer *lastVertexBuffer = nullptr;
 	gs_vertex_shader *lastVertexShader = nullptr;
@@ -1036,6 +1061,9 @@ struct gs_device {
 	void UpdateViewProjMatrix();
 
 	void FlushOutputViews();
+	void FlushShadersAndSamplers();
+	void ResetBoundState();
+	void ApplyDevicePriority();
 
 	void RebuildDevice();
 

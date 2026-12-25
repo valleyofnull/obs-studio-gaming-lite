@@ -180,6 +180,8 @@ void gs_shader::BuildConstantBuffer()
 			size = sizeof(float) * 4 * 4;
 			break;
 		case GS_SHADER_PARAM_TEXTURE:
+			textureParamIndices.push_back(i);
+			continue;
 		case GS_SHADER_PARAM_STRING:
 		case GS_SHADER_PARAM_UNKNOWN:
 			continue;
@@ -217,6 +219,9 @@ void gs_shader::BuildConstantBuffer()
 		if (FAILED(hr)) {
 			throw HRError("Failed to create constant buffer", hr);
 		}
+
+		constData.assign(bd.ByteWidth, 0);
+		constantsDirty = true;
 	}
 
 	for (size_t i = 0; i < params.size(); i++) {
@@ -252,8 +257,11 @@ void gs_shader::Compile(const char *shaderString, const char *file, const char *
 	uint64_t hash = fnv1a_hash(shaderString, shaderStrLen);
 	snprintf(hashstr, sizeof(hashstr), "%02llx", hash);
 
-	BPtr program_data = os_get_program_data_path_ptr("obs-studio/shader-cache");
-	auto cachePath = std::filesystem::u8path(program_data.Get()) / hashstr;
+	static const std::filesystem::path shaderCacheDir = []() {
+		BPtr program_data = os_get_program_data_path_ptr("obs-studio/shader-cache");
+		return std::filesystem::u8path(program_data.Get());
+	}();
+	auto cachePath = shaderCacheDir / hashstr;
 	// Increment if on-disk format changes
 	cachePath += ".v2";
 
@@ -339,24 +347,19 @@ void gs_shader::Compile(const char *shaderString, const char *file, const char *
 #endif
 }
 
-inline void gs_shader::UpdateParam(std::vector<uint8_t> &constData, gs_shader_param &param, bool &upload)
+inline void gs_shader::UpdateParam(gs_shader_param &param, bool &upload)
 {
 	if (param.type != GS_SHADER_PARAM_TEXTURE) {
 		if (!param.curValue.size()) {
 			throw "Not all shader parameters were set";
 		}
 
-		/* padding in case the constant needs to start at a new
-		 * register */
-		if (param.pos > constData.size()) {
-			uint8_t zero = 0;
-
-			constData.insert(constData.end(), param.pos - constData.size(), zero);
+		if (param.pos + param.curValue.size() > constData.size()) {
+			throw "Invalid constant data size given to shader";
 		}
 
-		constData.insert(constData.end(), param.curValue.begin(), param.curValue.end());
-
-		if (param.changed) {
+		if (param.changed || constantsDirty) {
+			memcpy(constData.data() + param.pos, param.curValue.data(), param.curValue.size());
 			upload = true;
 			param.changed = false;
 		}
@@ -372,7 +375,16 @@ inline void gs_shader::UpdateParam(std::vector<uint8_t> &constData, gs_shader_pa
 
 		if (param.nextSampler) {
 			ID3D11SamplerState *state = param.nextSampler->state;
-			device->context->PSSetSamplers(param.textureID, 1, &state);
+			if (param.textureID < GS_MAX_TEXTURES) {
+				if (device->boundSamplers[param.textureID] != state) {
+					device->context->PSSetSamplers(param.textureID, 1, &state);
+					device->boundSamplers[param.textureID] = state;
+				}
+				device->curSamplers[param.textureID] = param.nextSampler;
+				device->pixelShaderSamplersDirty = true;
+			} else {
+				device->context->PSSetSamplers(param.textureID, 1, &state);
+			}
 			param.nextSampler = nullptr;
 		}
 	}
@@ -380,20 +392,19 @@ inline void gs_shader::UpdateParam(std::vector<uint8_t> &constData, gs_shader_pa
 
 void gs_shader::UploadParams()
 {
-	std::vector<uint8_t> constData;
-	bool upload = false;
+	bool upload = constantsDirty && constantSize > 0;
 
-	constData.reserve(constantSize);
-
-	for (size_t i = 0; i < params.size(); i++) {
-		UpdateParam(constData, params[i], upload);
+	if (constantSize > 0) {
+		for (size_t i = 0; i < params.size(); i++) {
+			UpdateParam(params[i], upload);
+		}
+	} else {
+		for (size_t idx : textureParamIndices) {
+			UpdateParam(params[idx], upload);
+		}
 	}
 
-	if (constData.size() != constantSize) {
-		throw "Invalid constant data size given to shader";
-	}
-
-	if (upload) {
+	if (upload && constantSize > 0) {
 		D3D11_MAPPED_SUBRESOURCE map;
 		HRESULT hr;
 
@@ -402,8 +413,9 @@ void gs_shader::UploadParams()
 			throw HRError("Could not lock constant buffer", hr);
 		}
 
-		memcpy(map.pData, constData.data(), constData.size());
+		memcpy(map.pData, constData.data(), constantSize);
 		device->context->Unmap(constants, 0);
+		constantsDirty = false;
 	}
 }
 
@@ -416,6 +428,36 @@ void gs_shader_destroy(gs_shader_t *shader)
 		}
 		if (device->lastVertexShader == shader) {
 			device->lastVertexShader = nullptr;
+		}
+		if (device->curPixelShader == shader) {
+			device->curPixelShader = nullptr;
+		}
+		if (shader->type == GS_SHADER_VERTEX) {
+			gs_vertex_shader *vs = static_cast<gs_vertex_shader *>(shader);
+			if (device->boundVertexShader == vs->shader.Get()) {
+				device->context->VSSetShader(nullptr, nullptr, 0);
+				device->boundVertexShader = nullptr;
+			}
+			if (device->boundInputLayout == vs->layout.Get()) {
+				device->context->IASetInputLayout(nullptr);
+				device->boundInputLayout = nullptr;
+			}
+			if (vs->constants && device->boundVSConstBuf == vs->constants.Get()) {
+				ID3D11Buffer *nullBuf = nullptr;
+				device->context->VSSetConstantBuffers(0, 1, &nullBuf);
+				device->boundVSConstBuf = nullptr;
+			}
+		} else if (shader->type == GS_SHADER_PIXEL) {
+			gs_pixel_shader *ps = static_cast<gs_pixel_shader *>(shader);
+			if (device->boundPixelShader == ps->shader.Get()) {
+				device->context->PSSetShader(nullptr, nullptr, 0);
+				device->boundPixelShader = nullptr;
+			}
+			if (ps->constants && device->boundPSConstBuf == ps->constants.Get()) {
+				ID3D11Buffer *nullBuf = nullptr;
+				device->context->PSSetConstantBuffers(0, 1, &nullBuf);
+				device->boundPSConstBuf = nullptr;
+			}
 		}
 	}
 

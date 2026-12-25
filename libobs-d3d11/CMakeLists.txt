@@ -25,6 +25,10 @@ target_sources(
 configure_file(cmake/windows/obs-module.rc.in libobs-d3d11.rc)
 target_sources(libobs-d3d11 PRIVATE libobs-d3d11.rc)
 
+if(NOT DEFINED GPU_PRIORITY_VAL OR "${GPU_PRIORITY_VAL}" STREQUAL "")
+  set(GPU_PRIORITY_VAL 1)
+endif()
+
 target_compile_definitions(
   libobs-d3d11
   PRIVATE

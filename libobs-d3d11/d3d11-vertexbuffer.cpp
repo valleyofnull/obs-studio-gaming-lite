@@ -32,16 +32,20 @@ static inline void PushBuffer(UINT *refNumBuffers, ID3D11Buffer **buffers, uint3
 	}
 }
 
-void gs_vertex_buffer::FlushBuffer(ID3D11Buffer *buffer, void *array, size_t elementSize)
+void gs_vertex_buffer::FlushBuffer(ID3D11Buffer *buffer, void *array, size_t elementSize, size_t count)
 {
 	D3D11_MAPPED_SUBRESOURCE msr;
 	HRESULT hr;
+
+	size_t flushCount = (count < vbd.data->num) ? count : vbd.data->num;
+	if (!flushCount)
+		return;
 
 	if (FAILED(hr = device->context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &msr))) {
 		throw HRError("Failed to map buffer", hr);
 	}
 
-	memcpy(msr.pData, array, elementSize * vbd.data->num);
+	memcpy(msr.pData, array, elementSize * flushCount);
 	device->context->Unmap(buffer, 0);
 }
 

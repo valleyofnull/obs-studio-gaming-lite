@@ -22,6 +22,35 @@ static HANDLE get_lib(struct nvenc_data *enc, const char *lib)
 
 typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
 
+static bool get_obs_adapter_luid(LUID *luid_out)
+{
+	bool found = false;
+
+	obs_enter_graphics();
+	if (gs_get_device_type() == GS_DEVICE_DIRECT3D_11) {
+		ID3D11Device *obs_dev = (ID3D11Device *)gs_get_device_obj();
+		if (obs_dev) {
+			IDXGIDevice *dxgi_dev = NULL;
+			if (SUCCEEDED(obs_dev->lpVtbl->QueryInterface(obs_dev, &IID_IDXGIDevice, (void **)&dxgi_dev)) &&
+			    dxgi_dev) {
+				IDXGIAdapter *obs_adapter = NULL;
+				if (SUCCEEDED(dxgi_dev->lpVtbl->GetAdapter(dxgi_dev, &obs_adapter)) && obs_adapter) {
+					DXGI_ADAPTER_DESC desc;
+					if (SUCCEEDED(obs_adapter->lpVtbl->GetDesc(obs_adapter, &desc))) {
+						*luid_out = desc.AdapterLuid;
+						found = true;
+					}
+					obs_adapter->lpVtbl->Release(obs_adapter);
+				}
+				dxgi_dev->lpVtbl->Release(dxgi_dev);
+			}
+		}
+	}
+	obs_leave_graphics();
+
+	return found;
+}
+
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
 	HMODULE dxgi = get_lib(enc, "DXGI.dll");
@@ -29,10 +58,14 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	CREATEDXGIFACTORY1PROC create_dxgi;
 	PFN_D3D11_CREATE_DEVICE create_device;
 	IDXGIFactory1 *factory;
-	IDXGIAdapter *adapter;
+	IDXGIAdapter *adapter = NULL;
 	ID3D11Device *device;
 	ID3D11DeviceContext *context;
+	LUID obs_luid = {0, 0};
+	bool has_obs_luid;
 	HRESULT hr;
+
+	UNUSED_PARAMETER(settings);
 
 	if (!dxgi || !d3d11) {
 		return false;
@@ -52,12 +85,32 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	hr = factory->lpVtbl->EnumAdapters(factory, 0, &adapter);
-	factory->lpVtbl->Release(factory);
-	if (FAILED(hr)) {
-		error_hr("EnumAdapters failed");
-		return false;
+	has_obs_luid = get_obs_adapter_luid(&obs_luid);
+	if (has_obs_luid) {
+		IDXGIAdapter1 *adapter1 = NULL;
+		for (UINT i = 0; factory->lpVtbl->EnumAdapters1(factory, i, &adapter1) != DXGI_ERROR_NOT_FOUND; i++) {
+			DXGI_ADAPTER_DESC1 desc1;
+			if (SUCCEEDED(adapter1->lpVtbl->GetDesc1(adapter1, &desc1)) &&
+			    desc1.AdapterLuid.LowPart == obs_luid.LowPart &&
+			    desc1.AdapterLuid.HighPart == obs_luid.HighPart) {
+				adapter = (IDXGIAdapter *)adapter1;
+				break;
+			}
+			adapter1->lpVtbl->Release(adapter1);
+			adapter1 = NULL;
+		}
 	}
+
+	if (!adapter) {
+		hr = factory->lpVtbl->EnumAdapters(factory, 0, &adapter);
+		if (FAILED(hr)) {
+			factory->lpVtbl->Release(factory);
+			error_hr("EnumAdapters failed");
+			return false;
+		}
+	}
+
+	factory->lpVtbl->Release(factory);
 
 	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
 			   &context);
@@ -65,6 +118,18 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	if (FAILED(hr)) {
 		error_hr("D3D11CreateDevice failed");
 		return false;
+	}
+
+	{
+		IDXGIDevice *dxgi_dev = NULL;
+		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_dev)) &&
+		    dxgi_dev) {
+			HRESULT prio_hr = dxgi_dev->lpVtbl->SetGPUThreadPriority(dxgi_dev, 1);
+			if (FAILED(prio_hr) && prio_hr != E_ACCESSDENIED) {
+				debug("SetGPUThreadPriority failed: 0x%08lX", (unsigned long)prio_hr);
+			}
+			dxgi_dev->lpVtbl->Release(dxgi_dev);
+		}
 	}
 
 	enc->device = device;

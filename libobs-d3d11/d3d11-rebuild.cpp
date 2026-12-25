@@ -117,6 +117,7 @@ void gs_texture_2d::Rebuild(ID3D11Device *dev)
 		if (dxgi_res) {
 			GetSharedHandle(dxgi_res);
 		}
+		texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)keyedMutex.Assign());
 		device_texture_acquire_sync(this, 0, INFINITE);
 	}
 }
@@ -158,6 +159,7 @@ void gs_texture_2d::RebuildPaired_Y(ID3D11Device *dev)
 		if (dxgi_res) {
 			GetSharedHandle(dxgi_res);
 		}
+		texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)keyedMutex.Assign());
 		device_texture_acquire_sync(this, 0, INFINITE);
 	}
 }
@@ -239,6 +241,8 @@ void gs_vertex_shader::Rebuild(ID3D11Device *dev)
 		if (FAILED(hr)) {
 			throw HRError("Failed to create constant buffer", hr);
 		}
+		constData.assign(bd.ByteWidth, 0);
+		constantsDirty = true;
 	}
 
 	for (gs_shader_param &param : params) {
@@ -262,6 +266,8 @@ void gs_pixel_shader::Rebuild(ID3D11Device *dev)
 		if (FAILED(hr)) {
 			throw HRError("Failed to create constant buffer", hr);
 		}
+		constData.assign(bd.ByteWidth, 0);
+		constantsDirty = true;
 	}
 
 	for (gs_shader_param &param : params) {
@@ -508,6 +514,7 @@ try {
 	}
 
 	dev = device;
+	ApplyDevicePriority();
 
 	obj = first_obj;
 	while (obj) {
@@ -584,6 +591,7 @@ try {
 	curRasterState = nullptr;
 	curBlendState = nullptr;
 	curToplogy = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ResetBoundState();
 
 	for (auto &state : zstencilStates) {
 		state.Rebuild(dev);

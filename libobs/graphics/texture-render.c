@@ -33,7 +33,9 @@ struct gs_texture_render {
 	enum gs_color_format format;
 	enum gs_zstencil_format zsformat;
 
+	float idle_sec;
 	bool rendered;
+	bool rendered_this_tick;
 };
 
 gs_texrender_t *gs_texrender_create(enum gs_color_format format, enum gs_zstencil_format zsformat)
@@ -117,6 +119,9 @@ bool gs_texrender_begin_with_color_space(gs_texrender_t *texrender, uint32_t cx,
 
 	gs_set_viewport(0, 0, texrender->cx, texrender->cy);
 
+	texrender->idle_sec = 0.0f;
+	texrender->rendered_this_tick = true;
+
 	return true;
 }
 
@@ -138,6 +143,38 @@ void gs_texrender_reset(gs_texrender_t *texrender)
 {
 	if (texrender)
 		texrender->rendered = false;
+}
+
+void gs_texrender_release_buffers(gs_texrender_t *texrender)
+{
+	if (!texrender)
+		return;
+
+	gs_texture_destroy(texrender->target);
+	gs_zstencil_destroy(texrender->zs);
+	texrender->target = NULL;
+	texrender->zs = NULL;
+	texrender->cx = 0;
+	texrender->cy = 0;
+	texrender->idle_sec = 0.0f;
+	texrender->rendered = false;
+	texrender->rendered_this_tick = false;
+}
+
+void gs_texrender_tick_idle(gs_texrender_t *texrender, float seconds, float grace_sec)
+{
+	if (!texrender || !texrender->target)
+		return;
+
+	if (texrender->rendered_this_tick) {
+		texrender->rendered_this_tick = false;
+		texrender->idle_sec = 0.0f;
+		return;
+	}
+
+	texrender->idle_sec += seconds;
+	if (texrender->idle_sec >= grace_sec)
+		gs_texrender_release_buffers(texrender);
 }
 
 gs_texture_t *gs_texrender_get_texture(const gs_texrender_t *texrender)

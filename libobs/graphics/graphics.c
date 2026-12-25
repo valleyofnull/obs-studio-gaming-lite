@@ -587,7 +587,6 @@ void gs_render_start(bool b_new)
 		graphics->vbd = gs_vbdata_create();
 	} else {
 		graphics->vbd = gs_vertexbuffer_get_data(graphics->immediate_vertbuffer);
-		memset(graphics->vbd->colors, 0xFF, sizeof(uint32_t) * IMMEDIATE_COUNT);
 
 		graphics->verts.array = graphics->vbd->points;
 		graphics->norms.array = graphics->vbd->normals;
@@ -647,7 +646,17 @@ void gs_render_stop(enum gs_draw_mode mode)
 	}
 
 	if (graphics->using_immediate) {
-		gs_vertexbuffer_flush(graphics->immediate_vertbuffer);
+		if (!graphics->colors.num)
+			memset(graphics->vbd->colors, 0xFF, sizeof(uint32_t) * num);
+
+		struct gs_vb_data sub = *graphics->vbd;
+		sub.num = num;
+		if (!graphics->norms.num)
+			sub.normals = NULL;
+		if (!graphics->texverts[0].num)
+			sub.num_tex = 0;
+
+		gs_vertexbuffer_flush_direct(graphics->immediate_vertbuffer, &sub);
 
 		gs_load_vertexbuffer(graphics->immediate_vertbuffer);
 		gs_load_indexbuffer(NULL);

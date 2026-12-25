@@ -441,24 +441,46 @@ static bool set_priority(ID3D11Device *device, bool hags_enabled)
 		return false;
 	}
 
+	bool anySuccess = false;
 	NTSTATUS status = D3DKMTSetProcessSchedulingPriorityClass(
 		GetCurrentProcess(),
 		hags_enabled ? D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH : D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
 	if (status != 0) {
+		status = D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(),
+								 D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL);
+	}
+	if (status == 0) {
+		anySuccess = true;
+	} else {
 		blog(LOG_DEBUG, "%s: Failed to set process priority class: %d", __FUNCTION__, (int)status);
-		return false;
 	}
 
 	HRESULT hr = dxgiDevice->SetGPUThreadPriority(GPU_PRIORITY_VAL);
-	if (FAILED(hr)) {
-		blog(LOG_DEBUG, "%s: SetGPUThreadPriority failed", __FUNCTION__);
-		return false;
+	if (SUCCEEDED(hr)) {
+		anySuccess = true;
+	} else {
+		blog(LOG_DEBUG, "%s: SetGPUThreadPriority failed (%08lX)", __FUNCTION__, hr);
 	}
 
-	blog(LOG_INFO, "D3D11 GPU priority setup success");
-	return true;
+	if (anySuccess) {
+		blog(LOG_INFO, "D3D11 GPU priority setup success");
+	}
+	return anySuccess;
 }
 #endif
+
+void gs_device::ApplyDevicePriority()
+{
+	if (!increase_maximum_frame_latency(device)) {
+		blog(LOG_INFO, "DXGI increase maximum frame latency failed");
+	}
+
+#ifdef USE_GPU_PRIORITY
+	if (vendorId != 0x8086 && !set_priority(device, hagsEnabled)) {
+		blog(LOG_INFO, "D3D11 GPU priority setup failed (not admin?)");
+	}
+#endif
+}
 
 struct HagsStatus {
 	enum DriverSupport { ALWAYS_OFF, ALWAYS_ON, EXPERIMENTAL, STABLE, UNKNOWN };
@@ -592,13 +614,9 @@ static bool FastClearSupported(UINT vendorId, uint64_t version)
 		return true;
 	}
 
-	const uint16_t aa = (version >> 48) & 0xffff;
-	const uint16_t bb = (version >> 32) & 0xffff;
-	const uint16_t ccccc = (version >> 16) & 0xffff;
-	const uint16_t ddddd = version & 0xffff;
-
 	/* Check for NVIDIA driver version >= 31.0.15.2737 */
-	return aa >= 31 && bb >= 0 && ccccc >= 15 && ddddd >= 2737;
+	constexpr uint64_t kMinNvidiaDriver = (31ULL << 48) | (0ULL << 32) | (15ULL << 16) | 2737ULL;
+	return version >= kMinNvidiaDriver;
 }
 
 void gs_device::InitDevice(uint32_t adapterIdx)
@@ -637,28 +655,18 @@ void gs_device::InitDevice(uint32_t adapterIdx)
 
 	blog(LOG_INFO, "D3D11 loaded successfully, feature level used: %x", (unsigned int)levelUsed);
 
-	/* prevent stalls sometimes seen in Present calls */
-	if (!increase_maximum_frame_latency(device)) {
-		blog(LOG_INFO, "DXGI increase maximum frame latency failed");
-	}
-
 	/* Log HAGS status */
-	bool hags_enabled = false;
+	vendorId = desc.VendorId;
+	hagsEnabled = false;
 	if (auto hags_status = GetAdapterHagsStatus(&desc)) {
-		hags_enabled = hags_status->enabled;
+		hagsEnabled = hags_status->enabled;
 	}
 
-	if (hags_enabled) {
+	if (hagsEnabled) {
 		blog(LOG_WARNING, "Hardware-Accelerated GPU Scheduling enabled on adapter!");
 	}
 
-	/* adjust gpu thread priority on non-intel GPUs */
-#ifdef USE_GPU_PRIORITY
-	if (desc.VendorId != 0x8086 && !set_priority(device, hags_enabled)) {
-		blog(LOG_INFO, "D3D11 GPU priority setup "
-			       "failed (not admin?)");
-	}
-#endif
+	ApplyDevicePriority();
 
 	/* ---------------------------------------- */
 	/* check for nv12 texture output support    */
@@ -871,6 +879,10 @@ void gs_device::UpdateBlendState()
 
 void gs_device::UpdateViewProjMatrix()
 {
+	if (!curVertexShader || !curVertexShader->viewProj) {
+		return;
+	}
+
 	gs_matrix_get(&curViewMatrix);
 
 	/* negate Z col of the view matrix for right-handed coordinate system */
@@ -882,8 +894,74 @@ void gs_device::UpdateViewProjMatrix()
 	matrix4_mul(&curViewProjMatrix, &curViewMatrix, &curProjMatrix);
 	matrix4_transpose(&curViewProjMatrix, &curViewProjMatrix);
 
-	if (curVertexShader->viewProj) {
-		gs_shader_set_matrix4(curVertexShader->viewProj, &curViewProjMatrix);
+	gs_shader_set_matrix4(curVertexShader->viewProj, &curViewProjMatrix);
+}
+
+void gs_device::ResetBoundState()
+{
+	boundVertexShader = nullptr;
+	boundInputLayout = nullptr;
+	boundVSConstBuf = nullptr;
+	boundPixelShader = nullptr;
+	boundPSConstBuf = nullptr;
+	boundRTV = nullptr;
+	boundDSV = nullptr;
+	memset(boundSRVs, 0, sizeof(boundSRVs));
+	memset(boundSRVResources, 0, sizeof(boundSRVResources));
+	memset(boundSamplers, 0, sizeof(boundSamplers));
+	pixelShaderSamplersDirty = false;
+	viewportValid = false;
+	scissorRectValid = false;
+}
+
+void gs_device::FlushShadersAndSamplers()
+{
+	if (curVertexShader) {
+		ID3D11VertexShader *vs = curVertexShader->shader.Get();
+		ID3D11InputLayout *il = curVertexShader->layout.Get();
+		ID3D11Buffer *cb = curVertexShader->constants.Get();
+
+		if (boundVertexShader != vs) {
+			context->VSSetShader(vs, NULL, 0);
+			boundVertexShader = vs;
+		}
+		if (boundInputLayout != il) {
+			context->IASetInputLayout(il);
+			boundInputLayout = il;
+		}
+		if (boundVSConstBuf != cb) {
+			context->VSSetConstantBuffers(0, 1, &cb);
+			boundVSConstBuf = cb;
+		}
+	}
+
+	if (curPixelShader) {
+		ID3D11PixelShader *ps = curPixelShader->shader.Get();
+		ID3D11Buffer *cb = curPixelShader->constants.Get();
+
+		if (boundPixelShader != ps) {
+			context->PSSetShader(ps, NULL, 0);
+			boundPixelShader = ps;
+		}
+		if (boundPSConstBuf != cb) {
+			context->PSSetConstantBuffers(0, 1, &cb);
+			boundPSConstBuf = cb;
+		}
+
+		if (pixelShaderSamplersDirty) {
+			const size_t numSamplers = curPixelShader->samplers.size();
+			for (size_t i = 0; i < numSamplers && i < GS_MAX_TEXTURES; i++) {
+				ID3D11SamplerState *state = curPixelShader->samplers[i]->sampler.state.Get();
+				if (boundSamplers[i] != state) {
+					context->PSSetSamplers((UINT)i, 1, &state);
+					boundSamplers[i] = state;
+				}
+				if (curSamplers[i] && curSamplers[i]->state.Get() != state) {
+					curSamplers[i] = nullptr;
+				}
+			}
+			pixelShaderSamplersDirty = false;
+		}
 	}
 }
 
@@ -891,6 +969,7 @@ void gs_device::FlushOutputViews()
 {
 	if (curFramebufferInvalidate) {
 		ID3D11RenderTargetView *rtv = nullptr;
+		ID3D11Resource *rtRes = nullptr;
 		if (curRenderTarget) {
 			const int i = curRenderSide;
 			rtv = curFramebufferSrgb ? curRenderTarget->renderTargetLinear[i].Get()
@@ -899,12 +978,33 @@ void gs_device::FlushOutputViews()
 				blog(LOG_ERROR, "device_draw (D3D11): texture is not a render target");
 				return;
 			}
+			rtRes = curRenderTarget->texture.Get();
 		}
 		ID3D11DepthStencilView *dsv = nullptr;
 		if (curZStencilBuffer) {
 			dsv = curZStencilBuffer->view;
 		}
+
+		if (rtv == boundRTV && dsv == boundDSV) {
+			curFramebufferInvalidate = false;
+			return;
+		}
+
+		if (rtRes) {
+			for (UINT i = 0; i < GS_MAX_TEXTURES; i++) {
+				if (boundSRVResources[i] == rtRes) {
+					ID3D11ShaderResourceView *nullSrv = nullptr;
+					context->PSSetShaderResources(i, 1, &nullSrv);
+					boundSRVs[i] = nullptr;
+					boundSRVResources[i] = nullptr;
+					curTextures[i] = nullptr;
+				}
+			}
+		}
+
 		context->OMSetRenderTargets(1, &rtv, dsv);
+		boundRTV = rtv;
+		boundDSV = dsv;
 		curFramebufferInvalidate = false;
 	}
 }
@@ -1824,8 +1924,10 @@ void gs_device::LoadVertexBufferData()
 		std::fill_n(strides, numBuffers, 0);
 	}
 
-	std::fill_n(offsets, numBuffers, 0);
-	context->IASetVertexBuffers(0, numBuffers, buffers, strides, offsets);
+	if (numBuffers > 0) {
+		std::fill_n(offsets, numBuffers, 0);
+		context->IASetVertexBuffers(0, numBuffers, buffers, strides, offsets);
+	}
 
 	lastVertexBuffer = curVertexBuffer;
 	lastVertexShader = curVertexShader;
@@ -1870,14 +1972,29 @@ void device_load_indexbuffer(gs_device_t *device, gs_indexbuffer_t *indexbuffer)
 	device->context->IASetIndexBuffer(buffer, format, 0);
 }
 
+static inline ID3D11Resource *get_texture_d3d_resource(gs_texture_t *tex)
+{
+	if (!tex)
+		return nullptr;
+	if (tex->type == GS_TEXTURE_3D)
+		return static_cast<gs_texture_3d *>(tex)->texture.Get();
+	return static_cast<gs_texture_2d *>(tex)->texture.Get();
+}
+
 static void device_load_texture_internal(gs_device_t *device, gs_texture_t *tex, int unit,
 					 ID3D11ShaderResourceView *view)
 {
-	if (device->curTextures[unit] == tex) {
+	if (unit < 0 || unit >= GS_MAX_TEXTURES)
+		return;
+
+	if (device->boundSRVs[unit] == view) {
+		device->curTextures[unit] = tex;
 		return;
 	}
 
 	device->curTextures[unit] = tex;
+	device->boundSRVs[unit] = view;
+	device->boundSRVResources[unit] = get_texture_d3d_resource(tex);
 	device->context->PSSetShaderResources(unit, 1, &view);
 }
 
@@ -1907,95 +2024,75 @@ void device_load_samplerstate(gs_device_t *device, gs_samplerstate_t *samplersta
 {
 	ID3D11SamplerState *state = NULL;
 
-	if (device->curSamplers[unit] == samplerstate) {
+	if (unit < 0 || unit >= GS_MAX_TEXTURES)
 		return;
-	}
 
 	if (samplerstate) {
 		state = samplerstate->state;
 	}
 
 	device->curSamplers[unit] = samplerstate;
-	device->context->PSSetSamplers(unit, 1, &state);
+	if (device->boundSamplers[unit] != state) {
+		device->context->PSSetSamplers(unit, 1, &state);
+		device->boundSamplers[unit] = state;
+	}
 }
 
 void device_load_vertexshader(gs_device_t *device, gs_shader_t *vertshader)
 {
-	ID3D11VertexShader *shader = NULL;
-	ID3D11InputLayout *layout = NULL;
-	ID3D11Buffer *constants = NULL;
-
 	if (device->curVertexShader == vertshader) {
 		return;
 	}
 
 	gs_vertex_shader *vs = static_cast<gs_vertex_shader *>(vertshader);
 
-	if (vertshader) {
-		if (vertshader->type != GS_SHADER_VERTEX) {
-			blog(LOG_ERROR, "device_load_vertexshader (D3D11): "
-					"Specified shader is not a vertex "
-					"shader");
-			return;
-		}
-
-		shader = vs->shader;
-		layout = vs->layout;
-		constants = vs->constants;
+	if (vertshader && vertshader->type != GS_SHADER_VERTEX) {
+		blog(LOG_ERROR, "device_load_vertexshader (D3D11): "
+				"Specified shader is not a vertex "
+				"shader");
+		return;
 	}
 
 	device->curVertexShader = vs;
-	device->context->VSSetShader(shader, NULL, 0);
-	device->context->IASetInputLayout(layout);
-	device->context->VSSetConstantBuffers(0, 1, &constants);
 }
 
 static inline void clear_textures(gs_device_t *device)
 {
-	ID3D11ShaderResourceView *views[GS_MAX_TEXTURES];
-	memset(views, 0, sizeof(views));
+	bool anyBound = false;
+	for (int i = 0; i < GS_MAX_TEXTURES; i++) {
+		if (device->boundSRVs[i] != nullptr) {
+			anyBound = true;
+			break;
+		}
+	}
 	memset(device->curTextures, 0, sizeof(device->curTextures));
+	if (!anyBound)
+		return;
+
+	ID3D11ShaderResourceView *views[GS_MAX_TEXTURES] = {};
+	memset(device->boundSRVs, 0, sizeof(device->boundSRVs));
+	memset(device->boundSRVResources, 0, sizeof(device->boundSRVResources));
 	device->context->PSSetShaderResources(0, GS_MAX_TEXTURES, views);
 }
 
 void device_load_pixelshader(gs_device_t *device, gs_shader_t *pixelshader)
 {
-	ID3D11PixelShader *shader = NULL;
-	ID3D11Buffer *constants = NULL;
-	ID3D11SamplerState *states[GS_MAX_TEXTURES];
-
 	if (device->curPixelShader == pixelshader) {
 		return;
 	}
 
 	gs_pixel_shader *ps = static_cast<gs_pixel_shader *>(pixelshader);
 
-	if (pixelshader) {
-		if (pixelshader->type != GS_SHADER_PIXEL) {
-			blog(LOG_ERROR, "device_load_pixelshader (D3D11): "
-					"Specified shader is not a pixel "
-					"shader");
-			return;
-		}
-
-		shader = ps->shader;
-		constants = ps->constants;
-		ps->GetSamplerStates(states);
-	} else {
-		memset(states, 0, sizeof(states));
+	if (pixelshader && pixelshader->type != GS_SHADER_PIXEL) {
+		blog(LOG_ERROR, "device_load_pixelshader (D3D11): "
+				"Specified shader is not a pixel "
+				"shader");
+		return;
 	}
 
-	clear_textures(device);
-
 	device->curPixelShader = ps;
-	device->context->PSSetShader(shader, NULL, 0);
-	device->context->PSSetConstantBuffers(0, 1, &constants);
-	device->context->PSSetSamplers(0, GS_MAX_TEXTURES, states);
-
-	for (int i = 0; i < GS_MAX_TEXTURES; i++) {
-		if (device->curSamplers[i] && device->curSamplers[i]->state != states[i]) {
-			device->curSamplers[i] = nullptr;
-		}
+	if (ps) {
+		device->pixelShaderSamplersDirty = true;
 	}
 }
 
@@ -2266,7 +2363,7 @@ void device_begin_frame(gs_device_t *device)
 
 void device_begin_scene(gs_device_t *device)
 {
-	clear_textures(device);
+	UNUSED_PARAMETER(device);
 }
 
 void device_draw(gs_device_t *device, enum gs_draw_mode draw_mode, uint32_t start_vert, uint32_t num_verts)
@@ -2289,6 +2386,7 @@ void device_draw(gs_device_t *device, enum gs_draw_mode draw_mode, uint32_t star
 		}
 
 		device->FlushOutputViews();
+		device->FlushShadersAndSamplers();
 
 		gs_effect_t *effect = gs_get_effect();
 		if (effect) {
@@ -2395,6 +2493,17 @@ bool device_is_present_ready(gs_device_t *device)
 	gs_swap_chain *const curSwapChain = device->curSwapChain;
 	bool ready = curSwapChain != nullptr;
 	if (ready) {
+		HWND root = curSwapChain->hwnd ? GetAncestor(curSwapChain->hwnd, GA_ROOT) : NULL;
+		if (root && IsIconic(root))
+			return false;
+
+		if (curSwapChain->occluded) {
+			HRESULT hr = curSwapChain->swap->Present(0, DXGI_PRESENT_TEST);
+			if (hr == DXGI_STATUS_OCCLUDED)
+				return false;
+			curSwapChain->occluded = false;
+		}
+
 		const HANDLE hWaitable = curSwapChain->hWaitable;
 		ready = (hWaitable == NULL) || WaitForSingleObject(hWaitable, 0) == WAIT_OBJECT_0;
 	} else {
@@ -2409,11 +2518,15 @@ void device_present(gs_device_t *device)
 	gs_swap_chain *const curSwapChain = device->curSwapChain;
 	if (curSwapChain) {
 		device->context->OMSetRenderTargets(0, nullptr, nullptr);
+		device->boundRTV = nullptr;
+		device->boundDSV = nullptr;
 		device->curFramebufferInvalidate = true;
 
 		const UINT interval = curSwapChain->hWaitable ? 1 : 0;
 		const HRESULT hr = curSwapChain->swap->Present(interval, 0);
-		if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+		if (hr == DXGI_STATUS_OCCLUDED) {
+			curSwapChain->occluded = true;
+		} else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
 			device->RebuildDevice();
 		}
 	} else {
@@ -2594,6 +2707,11 @@ void device_stencil_op(gs_device_t *device, enum gs_stencil_side side, enum gs_s
 
 void device_set_viewport(gs_device_t *device, int x, int y, int width, int height)
 {
+	if (device->viewportValid && device->viewport.x == x && device->viewport.y == y &&
+	    device->viewport.cx == width && device->viewport.cy == height) {
+		return;
+	}
+
 	D3D11_VIEWPORT vp;
 	memset(&vp, 0, sizeof(vp));
 	vp.MaxDepth = 1.0f;
@@ -2607,6 +2725,7 @@ void device_set_viewport(gs_device_t *device, int x, int y, int width, int heigh
 	device->viewport.y = y;
 	device->viewport.cx = width;
 	device->viewport.cy = height;
+	device->viewportValid = true;
 }
 
 void device_get_viewport(const gs_device_t *device, struct gs_rect *rect)
@@ -2616,19 +2735,24 @@ void device_get_viewport(const gs_device_t *device, struct gs_rect *rect)
 
 void device_set_scissor_rect(gs_device_t *device, const struct gs_rect *rect)
 {
-	D3D11_RECT d3drect;
+	const bool enable = (rect != NULL);
+	if (device->rasterState.scissorEnabled != enable) {
+		device->rasterState.scissorEnabled = enable;
+		device->rasterStateChanged = true;
+	}
 
-	device->rasterState.scissorEnabled = (rect != NULL);
-
-	if (rect != NULL) {
+	if (enable) {
+		D3D11_RECT d3drect;
 		d3drect.left = rect->x;
 		d3drect.top = rect->y;
 		d3drect.right = rect->x + rect->cx;
 		d3drect.bottom = rect->y + rect->cy;
-		device->context->RSSetScissorRects(1, &d3drect);
+		if (!device->scissorRectValid || memcmp(&d3drect, &device->curScissorRect, sizeof(d3drect)) != 0) {
+			device->context->RSSetScissorRects(1, &d3drect);
+			device->curScissorRect = d3drect;
+			device->scissorRectValid = true;
+		}
 	}
-
-	device->rasterStateChanged = true;
 }
 
 void device_ortho(gs_device_t *device, float left, float right, float top, float bottom, float zNear, float zFar)
@@ -2709,8 +2833,36 @@ void gs_swapchain_destroy(gs_swapchain_t *swapchain)
 	delete swapchain;
 }
 
+static void unbind_destroyed_texture(gs_texture_t *tex)
+{
+	if (!tex || !tex->device)
+		return;
+
+	gs_device_t *device = tex->device;
+	ID3D11Resource *res = get_texture_d3d_resource(tex);
+
+	for (UINT i = 0; i < GS_MAX_TEXTURES; i++) {
+		if (device->curTextures[i] == tex || (res && device->boundSRVResources[i] == res)) {
+			ID3D11ShaderResourceView *nullSrv = nullptr;
+			device->context->PSSetShaderResources(i, 1, &nullSrv);
+			device->curTextures[i] = nullptr;
+			device->boundSRVs[i] = nullptr;
+			device->boundSRVResources[i] = nullptr;
+		}
+	}
+
+	if (tex->type != GS_TEXTURE_3D && device->curRenderTarget == static_cast<gs_texture_2d *>(tex)) {
+		device->context->OMSetRenderTargets(0, nullptr, nullptr);
+		device->curRenderTarget = nullptr;
+		device->boundRTV = nullptr;
+		device->boundDSV = nullptr;
+		device->curFramebufferInvalidate = true;
+	}
+}
+
 void gs_texture_destroy(gs_texture_t *tex)
 {
+	unbind_destroyed_texture(tex);
 	delete tex;
 }
 
@@ -2784,6 +2936,7 @@ void *gs_texture_get_obj(gs_texture_t *tex)
 
 void gs_cubetexture_destroy(gs_texture_t *cubetex)
 {
+	unbind_destroyed_texture(cubetex);
 	delete cubetex;
 }
 
@@ -2809,6 +2962,7 @@ enum gs_color_format gs_cubetexture_get_color_format(const gs_texture_t *cubetex
 
 void gs_voltexture_destroy(gs_texture_t *voltex)
 {
+	unbind_destroyed_texture(voltex);
 	delete voltex;
 }
 
@@ -2889,9 +3043,16 @@ void gs_samplerstate_destroy(gs_samplerstate_t *samplerstate)
 	}
 
 	if (samplerstate->device) {
-		for (int i = 0; i < GS_MAX_TEXTURES; i++) {
-			if (samplerstate->device->curSamplers[i] == samplerstate) {
-				samplerstate->device->curSamplers[i] = nullptr;
+		gs_device_t *device = samplerstate->device;
+		ID3D11SamplerState *rawState = samplerstate->state.Get();
+		for (UINT i = 0; i < GS_MAX_TEXTURES; i++) {
+			if (device->curSamplers[i] == samplerstate) {
+				device->curSamplers[i] = nullptr;
+			}
+			if (rawState && device->boundSamplers[i] == rawState) {
+				ID3D11SamplerState *nullSampler = nullptr;
+				device->context->PSSetSamplers(i, 1, &nullSampler);
+				device->boundSamplers[i] = nullptr;
 			}
 		}
 	}
@@ -2925,24 +3086,24 @@ static inline void gs_vertexbuffer_flush_internal(gs_vertbuffer_t *vertbuffer, c
 	}
 
 	if (data->points) {
-		vertbuffer->FlushBuffer(vertbuffer->vertexBuffer, data->points, sizeof(vec3));
+		vertbuffer->FlushBuffer(vertbuffer->vertexBuffer, data->points, sizeof(vec3), data->num);
 	}
 
 	if (vertbuffer->normalBuffer && data->normals) {
-		vertbuffer->FlushBuffer(vertbuffer->normalBuffer, data->normals, sizeof(vec3));
+		vertbuffer->FlushBuffer(vertbuffer->normalBuffer, data->normals, sizeof(vec3), data->num);
 	}
 
 	if (vertbuffer->tangentBuffer && data->tangents) {
-		vertbuffer->FlushBuffer(vertbuffer->tangentBuffer, data->tangents, sizeof(vec3));
+		vertbuffer->FlushBuffer(vertbuffer->tangentBuffer, data->tangents, sizeof(vec3), data->num);
 	}
 
 	if (vertbuffer->colorBuffer && data->colors) {
-		vertbuffer->FlushBuffer(vertbuffer->colorBuffer, data->colors, sizeof(uint32_t));
+		vertbuffer->FlushBuffer(vertbuffer->colorBuffer, data->colors, sizeof(uint32_t), data->num);
 	}
 
 	for (size_t i = 0; i < num_tex; i++) {
 		gs_tvertarray &tv = data->tvarray[i];
-		vertbuffer->FlushBuffer(vertbuffer->uvBuffers[i], tv.array, tv.width * sizeof(float));
+		vertbuffer->FlushBuffer(vertbuffer->uvBuffers[i], tv.array, tv.width * sizeof(float), data->num);
 	}
 }
 
@@ -3260,12 +3421,14 @@ int device_texture_acquire_sync(gs_texture_t *tex, uint64_t key, uint32_t ms)
 		return 0;
 	}
 
-	ComQIPtr<IDXGIKeyedMutex> keyedMutex(tex2d->texture);
-	if (!keyedMutex) {
-		return -1;
+	if (!tex2d->keyedMutex) {
+		tex2d->texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)tex2d->keyedMutex.Assign());
+		if (!tex2d->keyedMutex) {
+			return -1;
+		}
 	}
 
-	HRESULT hr = keyedMutex->AcquireSync(key, ms);
+	HRESULT hr = tex2d->keyedMutex->AcquireSync(key, ms);
 	if (hr == S_OK) {
 		tex2d->acquired = true;
 		return 0;
@@ -3287,12 +3450,14 @@ extern "C" EXPORT int device_texture_release_sync(gs_texture_t *tex, uint64_t ke
 		return 0;
 	}
 
-	ComQIPtr<IDXGIKeyedMutex> keyedMutex(tex2d->texture);
-	if (!keyedMutex) {
-		return -1;
+	if (!tex2d->keyedMutex) {
+		tex2d->texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)tex2d->keyedMutex.Assign());
+		if (!tex2d->keyedMutex) {
+			return -1;
+		}
 	}
 
-	HRESULT hr = keyedMutex->ReleaseSync(key);
+	HRESULT hr = tex2d->keyedMutex->ReleaseSync(key);
 	if (hr == S_OK) {
 		tex2d->acquired = false;
 		return 0;

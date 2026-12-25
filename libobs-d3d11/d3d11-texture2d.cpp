@@ -49,6 +49,38 @@ void gs_texture_2d::InitSRD(std::vector<D3D11_SUBRESOURCE_DATA> &srd)
 	}
 }
 
+void gs_texture_2d::InitSRDDirect(std::vector<D3D11_SUBRESOURCE_DATA> &outSrd, const uint8_t *const *srcData)
+{
+	uint32_t rowSizeBytes = width * gs_get_format_bpp(format);
+	uint32_t texSizeBytes = (uint32_t)((uint64_t)height * rowSizeBytes / 8);
+	size_t textures = type == GS_TEXTURE_2D ? 1 : 6;
+	uint32_t actual_levels = levels;
+	size_t curTex = 0;
+
+	if (!actual_levels) {
+		actual_levels = gs_get_total_levels(width, height, 1);
+	}
+
+	rowSizeBytes /= 8;
+	outSrd.reserve(textures * actual_levels);
+
+	for (size_t i = 0; i < textures; i++) {
+		uint32_t newRowSize = rowSizeBytes;
+		uint32_t newTexSize = texSizeBytes;
+
+		for (uint32_t j = 0; j < actual_levels; j++) {
+			D3D11_SUBRESOURCE_DATA newSRD;
+			newSRD.pSysMem = srcData[curTex++];
+			newSRD.SysMemPitch = newRowSize;
+			newSRD.SysMemSlicePitch = newTexSize;
+			outSrd.push_back(newSRD);
+
+			newRowSize /= 2;
+			newTexSize /= 4;
+		}
+	}
+}
+
 void gs_texture_2d::BackupTexture(const uint8_t *const *data)
 {
 	uint32_t textures = type == GS_TEXTURE_CUBE ? 6 : 1;
@@ -131,12 +163,20 @@ void gs_texture_2d::InitTexture(const uint8_t *const *data)
 		td.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
 	}
 
+	std::vector<D3D11_SUBRESOURCE_DATA> tempSrd;
+	const D3D11_SUBRESOURCE_DATA *initData = NULL;
 	if (data) {
-		BackupTexture(data);
-		InitSRD(srd);
+		if (isDynamic || (flags & GS_NO_RAM_BACKUP) != 0) {
+			InitSRDDirect(tempSrd, data);
+			initData = tempSrd.data();
+		} else {
+			BackupTexture(data);
+			InitSRD(srd);
+			initData = srd.data();
+		}
 	}
 
-	hr = device->device->CreateTexture2D(&td, data ? srd.data() : NULL, texture.Assign());
+	hr = device->device->CreateTexture2D(&td, initData, texture.Assign());
 	if (FAILED(hr)) {
 		throw HRError("Failed to create 2D texture", hr);
 	}
@@ -163,15 +203,14 @@ void gs_texture_2d::InitTexture(const uint8_t *const *data)
 			GetSharedHandle(dxgi_res);
 
 			if (flags & GS_SHARED_KM_TEX) {
-				ComPtr<IDXGIKeyedMutex> km;
-				hr = texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)&km);
+				hr = texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)keyedMutex.Assign());
 				if (FAILED(hr)) {
 					throw HRError("Failed to query "
 						      "IDXGIKeyedMutex",
 						      hr);
 				}
 
-				km->AcquireSync(0, INFINITE);
+				keyedMutex->AcquireSync(0, INFINITE);
 				acquired = true;
 			}
 		}
@@ -354,6 +393,10 @@ gs_texture_2d::gs_texture_2d(gs_device_t *device, uint32_t handle, bool ntHandle
 	this->dxgiFormatView = ConvertGSTextureFormatView(format);
 	this->dxgiFormatViewLinear = ConvertGSTextureFormatViewLinear(format);
 
+	if ((td.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0) {
+		texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)keyedMutex.Assign());
+	}
+
 	InitResourceView();
 }
 
@@ -376,6 +419,10 @@ gs_texture_2d::gs_texture_2d(gs_device_t *device, ID3D11Texture2D *obj)
 	this->dxgiFormatResource = ConvertGSTextureFormatResource(format);
 	this->dxgiFormatView = ConvertGSTextureFormatView(format);
 	this->dxgiFormatViewLinear = ConvertGSTextureFormatViewLinear(format);
+
+	if ((td.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0) {
+		texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)keyedMutex.Assign());
+	}
 
 	InitResourceView();
 }

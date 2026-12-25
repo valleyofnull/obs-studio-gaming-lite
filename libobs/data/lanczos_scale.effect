@@ -43,22 +43,35 @@ VertOut VSDefault(VertData v_in)
 	return vert_out;
 }
 
-float weight(float x)
-{
-	float x_pi = x * 3.141592654;
-	return 3.0 * sin(x_pi) * sin(x_pi * (1.0 / 3.0)) / (x_pi * x_pi);
-}
-
 void weight6(float f_neg, out float3 tap012, out float3 tap345)
 {
-	tap012 = float3(
-		weight(f_neg - 2.0),
-		weight(f_neg - 1.0),
-		min(1.0, weight(f_neg))); // Replace NaN with 1.0.
-	tap345 = float3(
-		weight(f_neg + 1.0),
-		weight(f_neg + 2.0),
-		weight(f_neg + 3.0));
+	bool shifted = (f_neg < -0.5);
+	float t = shifted ? (f_neg + 1.0) : f_neg;
+
+	if (abs(t) < 1.0e-10) {
+		tap012 = shifted ? float3(0.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+		tap345 = shifted ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 0.0);
+		return;
+	}
+
+	// Exact 60-degree (pi/3) angle-addition reduction:
+	// sin((f + k) * pi) = (-1)^k * sin(f * pi) cancels during normalization,
+	// reducing 24 sin() ops/pixel to 2 sincos instructions (portable HLSL/GLSL/Metal).
+	float a = t * 1.047197551; // pi / 3
+	float s = sin(a);
+	float c = cos(a);
+	float hs = -0.5 * s;
+	float sc = 0.866025404 * c; // sqrt(3) / 2 * cos(a)
+	float s_neg = hs - sc;
+	float s_pos = hs + sc;
+
+	float3 num = shifted ? float3(s, s_neg, s_pos) : float3(s_neg, s_pos, s);
+
+	float3 x012 = float3(f_neg - 2.0, f_neg - 1.0, f_neg);
+	float3 x345 = float3(f_neg + 1.0, f_neg + 2.0, f_neg + 3.0);
+
+	tap012 = num / (x012 * x012);
+	tap345 = num / (x345 * x345);
 
 	// Normalize weights
 	float sum = tap012.x + tap012.y + tap012.z + tap345.x + tap345.y + tap345.z;

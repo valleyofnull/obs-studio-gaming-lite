@@ -452,6 +452,8 @@ EXPORT bool gs_texrender_begin_with_color_space(gs_texrender_t *texrender, uint3
 						enum gs_color_space space);
 EXPORT void gs_texrender_end(gs_texrender_t *texrender);
 EXPORT void gs_texrender_reset(gs_texrender_t *texrender);
+EXPORT void gs_texrender_release_buffers(gs_texrender_t *texrender);
+EXPORT void gs_texrender_tick_idle(gs_texrender_t *texrender, float seconds, float grace_sec);
 EXPORT gs_texture_t *gs_texrender_get_texture(const gs_texrender_t *texrender);
 EXPORT enum gs_color_format gs_texrender_get_format(const gs_texrender_t *texrender);
 
@@ -468,6 +470,7 @@ EXPORT enum gs_color_format gs_texrender_get_format(const gs_texrender_t *texren
 				 *    creating a vertex/index buffer */
 #define GS_SHARED_TEX (1 << 5)
 #define GS_SHARED_KM_TEX (1 << 6)
+#define GS_NO_RAM_BACKUP (1 << 7) /**<< skip D3D11 RAM backup copy for reloadable textures */
 
 /* ---------------- */
 /* global functions */
