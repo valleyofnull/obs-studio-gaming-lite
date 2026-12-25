@@ -19,20 +19,36 @@
 
 #include <public.sdk/source/vst/moduleinfo/moduleinfo.h>
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #ifndef kVstAudioEffectClass
 #define kVstAudioEffectClass "Audio Module Class"
 #endif
 
+constexpr int64_t kVst3CacheVersion = 2;
+
+struct VST3FileFingerprint {
+	int64_t mtime_ns = 0;
+	uint64_t size = 0;
+
+	bool operator==(const VST3FileFingerprint &other) const noexcept
+	{
+		return mtime_ns == other.mtime_ns && size == other.size;
+	}
+
+	bool operator!=(const VST3FileFingerprint &other) const noexcept { return !(*this == other); }
+};
+
 struct VST3ClassInfo {
 	std::string name;
 	std::string id;
 	std::string path;
 	std::string pluginName;
+	int64_t mtime_ns = 0;
+	uint64_t size = 0;
 	bool isFX = false;
 	bool discardable =
 		false; // Optional but requested to us by Steinberg: the classes need to be reloaded from the module at each host startup and can not be cached (ex: Waves plugins).
@@ -40,8 +56,12 @@ struct VST3ClassInfo {
 
 struct ModuleCache {
 	bool discardable = false;
+	bool hasFingerprint = false;
+	VST3FileFingerprint fingerprint;
 	std::vector<VST3ClassInfo> classes;
 };
+
+using VST3DiscoveredMap = std::unordered_map<std::string, VST3FileFingerprint>;
 
 class VST3Scanner {
 public:
@@ -50,15 +70,23 @@ public:
 	std::string getPathById(const std::string &class_id) const;
 	bool moduleHasMultipleClasses(const std::string &bundlePath) const;
 	bool hasVST3();
-	bool addModuleClasses(const std::string &bundlePath);
+	VST3DiscoveredMap discoverVST3Modules();
+	bool addModuleClasses(const std::string &bundlePath, const VST3FileFingerprint &fp = {});
 	bool scanForVST3Plugins();
+	bool scanForVST3Plugins(const VST3DiscoveredMap &discovered);
 	std::vector<VST3ClassInfo> pluginList;
 	void sort();
 	std::unordered_map<std::string, size_t> classCount;
-	void updateModulesList(std::unordered_map<std::string, ModuleCache> &modules);
+	VST3DiscoveredMap emptyModules;
+	void updateModulesList(const std::unordered_map<std::string, ModuleCache> &cachedModules,
+			       const VST3DiscoveredMap &cachedEmpty, const VST3DiscoveredMap &discovered);
+
+	static bool loadCache(const std::string &jsonPath, std::unordered_map<std::string, ModuleCache> &modulesOut,
+			      VST3DiscoveredMap &emptyOut, int64_t &versionOut);
+	bool saveCache(const std::string &jsonPath) const;
 
 private:
-	std::unordered_set<std::string> getVST3Paths();
-	bool tryReadModuleInfo(const std::string &bundlePath);
-	bool loadFromModuleInfo(const Steinberg::ModuleInfo &info, const std::string &bundlePath);
+	bool tryReadModuleInfo(const std::string &bundlePath, const VST3FileFingerprint &fp);
+	bool loadFromModuleInfo(const Steinberg::ModuleInfo &info, const std::string &bundlePath,
+				const VST3FileFingerprint &fp);
 };

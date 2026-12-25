@@ -118,7 +118,9 @@ VST3Plugin::~VST3Plugin()
 
 void VST3Plugin::deactivateComponent() const
 {
-	vstPlug->setActive(false);
+	if (vstPlug) {
+		vstPlug->setActive(false);
+	}
 }
 
 void VST3Plugin::setBusActive(MediaType type, BusDirection direction, int which, bool active) const
@@ -224,7 +226,7 @@ bool VST3Plugin::init(const std::string &classId, const std::string &path_, int 
 
 	path = path_;
 
-	sampleRate = sampleRate;
+	this->sampleRate = sampleRate;
 	maxBlockSize = max_blocksize;
 	symbolicSampleSize = kSample32;
 	realtime = kRealtime;
@@ -256,9 +258,6 @@ bool VST3Plugin::init(const std::string &classId, const std::string &path_, int 
 
 	for (auto &classInfo : factory.classInfos()) {
 		if (classInfo.category() == kVstAudioEffectClass && classInfo.ID().toString() == classId) {
-			if (classId != classInfo.ID().toString()) {
-				continue;
-			}
 			plugProvider = owned(new OBSPlugProvider(factory, classInfo, false));
 			if (plugProvider->setup(hostContext->getFUnknown()) == false) {
 				plugProvider = nullptr;
@@ -434,7 +433,9 @@ void VST3Plugin::postprocess()
 
 void VST3Plugin::setProcessing(bool processing) const
 {
-	audioEffect->setProcessing(processing);
+	if (audioEffect) {
+		audioEffect->setProcessing(processing);
+	}
 }
 
 bool VST3Plugin::process(int numSamples)
@@ -469,10 +470,27 @@ bool VST3Plugin::process(int numSamples)
 
 Steinberg::Vst::Sample32 *VST3Plugin::channelBuffer32(const BusDirection direction, const int ch) const
 {
+	if (ch < 0) {
+		return nullptr;
+	}
 	if (direction == kInput) {
-		return processData.inputs[mainInputBusIndex].channelBuffers32[ch];
+		if (!processData.inputs || mainInputBusIndex < 0 || mainInputBusIndex >= processData.numInputs) {
+			return nullptr;
+		}
+		const auto &bus = processData.inputs[mainInputBusIndex];
+		if (!bus.channelBuffers32 || ch >= bus.numChannels) {
+			return nullptr;
+		}
+		return bus.channelBuffers32[ch];
 	} else if (direction == kOutput) {
-		return processData.outputs[mainOutputBusIndex].channelBuffers32[ch];
+		if (!processData.outputs || mainOutputBusIndex < 0 || mainOutputBusIndex >= processData.numOutputs) {
+			return nullptr;
+		}
+		const auto &bus = processData.outputs[mainOutputBusIndex];
+		if (!bus.channelBuffers32 || ch >= bus.numChannels) {
+			return nullptr;
+		}
+		return bus.channelBuffers32[ch];
 	} else {
 		return nullptr;
 	}
@@ -480,11 +498,15 @@ Steinberg::Vst::Sample32 *VST3Plugin::channelBuffer32(const BusDirection directi
 
 Steinberg::Vst::Sample32 *VST3Plugin::auxChannelBuffer32(const BusDirection direction, const int ch) const
 {
-	if (direction == kInput) {
-		return processData.inputs[auxBusIndex].channelBuffers32[ch];
-	} else {
+	if (direction != kInput || ch < 0 || !processData.inputs || auxBusIndex < 0 ||
+	    auxBusIndex >= processData.numInputs) {
 		return nullptr;
 	}
+	const auto &bus = processData.inputs[auxBusIndex];
+	if (!bus.channelBuffers32 || ch >= bus.numChannels) {
+		return nullptr;
+	}
+	return bus.channelBuffers32[ch];
 }
 
 /* hack ripped from Juce, to create the view even with badly coded VST3s... */
@@ -515,7 +537,7 @@ bool VST3Plugin::createView()
 
 	if (view) {
 		debugvst3plugin("Editor view or window already exists");
-		return false;
+		return true;
 	} else {
 		tryCreatingView();
 	}
@@ -528,26 +550,31 @@ bool VST3Plugin::createView()
 #ifdef _WIN32
 	if (view->isPlatformTypeSupported(Steinberg::kPlatformTypeHWND) != Steinberg::kResultTrue) {
 		infovst3plugin("Editor view does not support HWND");
+		view = nullptr;
 		return false;
 	}
 #elif defined(__APPLE__)
 	if (view->isPlatformTypeSupported(Steinberg::kPlatformTypeNSView) != Steinberg::kResultTrue) {
 		infovst3plugin("Editor view does not support NSView");
+		view = nullptr;
 		return false;
 	}
 #elif defined(__linux__)
 	if (hostContext->backend() == VST3Backend::X11 &&
 	    view->isPlatformTypeSupported(Steinberg::kPlatformTypeX11EmbedWindowID) != Steinberg::kResultTrue) {
 		infovst3plugin("Editor view does not support X11");
+		view = nullptr;
 		return false;
 	}
 	if (hostContext->backend() == VST3Backend::Wayland) {
 		infovst3plugin(
 			"Our VST3 host does not support Wayland for GUI. VST3s will be active in headless mode.");
+		view = nullptr;
 		return false;
 	}
 #else
 	infovst3plugin("Platform is not supported yet");
+	view = nullptr;
 	return false;
 #endif
 

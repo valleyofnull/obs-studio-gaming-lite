@@ -39,7 +39,9 @@
 #include <util/pipe.h>
 #include <util/platform.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -49,6 +51,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -170,144 +173,244 @@ void unloadHost()
 VST3Scanner *list;
 std::atomic<bool> vst3ScanDone;
 static std::thread vst3ScanThread;
-os_process_pipe_t *vst3ScanPipe;
 
-static os_process_pipe_t *start_pipe(const char *jsonpath)
+static os_process_pipe_t *start_pipe(const char *jsonpath, bool forceRescan)
 {
 	char *exe = os_get_executable_path_ptr(VST3_SCANNER);
 	os_process_args_t *args = os_process_args_create(exe);
 	bfree(exe);
 
 	os_process_args_add_arg(args, jsonpath);
+	if (forceRescan) {
+		os_process_args_add_arg(args, "--force");
+	}
 
 	os_process_pipe_t *pipe = os_process_pipe_create2(args, "r");
 	os_process_args_destroy(args);
 	return pipe;
 }
 
-static bool vst3JSONLoad()
+static bool vst3JSONLoad(const std::string &jsonPath)
 {
-	char *path = obs_module_config_path("vst3list.json");
-	if (!path) {
-		return false;
-	}
+	std::unordered_map<std::string, ModuleCache> cachedModules;
+	VST3DiscoveredMap cachedEmpty;
+	int64_t cacheVersion = 0;
 
-	obs_data_t *root = obs_data_create_from_json_file_safe(path, "bak");
-	bfree(path);
-	if (!root) {
-		return false;
-	}
-
-	obs_data_array_t *jsonPluginList = obs_data_get_array(root, "plugins");
-	if (!jsonPluginList) {
-		obs_data_release(root);
+	if (!VST3Scanner::loadCache(jsonPath, cachedModules, cachedEmpty, cacheVersion)) {
 		return false;
 	}
 
 	list->pluginList.clear();
 	list->classCount.clear();
+	list->emptyModules = std::move(cachedEmpty);
 
-	size_t jsonPluginNumber = obs_data_array_count(jsonPluginList);
-	for (size_t i = 0; i < jsonPluginNumber; ++i) {
-		obs_data_t *obj = obs_data_array_item(jsonPluginList, i);
-		VST3ClassInfo classInfo;
-
-		classInfo.name = obs_data_get_string(obj, "name");
-		classInfo.id = obs_data_get_string(obj, "id");
-		classInfo.path = obs_data_get_string(obj, "path");
-		classInfo.pluginName = obs_data_get_string(obj, "pluginName");
-		classInfo.discardable = obs_data_get_bool(obj, "discardable");
-		classInfo.isFX = obs_data_get_bool(obj, "isFX");
-
-		obs_data_release(obj);
-
-		if (classInfo.path.empty()) {
+	for (auto &[modulePath, m] : cachedModules) {
+		std::error_code ec;
+		if (!std::filesystem::exists(std::filesystem::u8path(modulePath), ec) || ec) {
 			continue;
 		}
-
-		try {
-			if (!std::filesystem::exists(std::filesystem::u8path(classInfo.path))) {
-				continue;
-			}
-		} catch (const std::filesystem::filesystem_error &e) {
-			blog(LOG_ERROR, "[VST3 Scanner] Cannot access %s: %s", classInfo.path.c_str(), e.what());
-			continue;
+		for (auto &classInfo : m.classes) {
+			++list->classCount[modulePath];
+			list->pluginList.push_back(std::move(classInfo));
 		}
-
-		++list->classCount[classInfo.path];
-		list->pluginList.push_back(std::move(classInfo));
 	}
-	obs_data_array_release(jsonPluginList);
-	obs_data_release(root);
 
 	list->sort();
-
 	return true;
 }
 
-static void getScanResult(obs_source_t *src)
+static void logAvailableFxPlugins()
 {
-	char data[64];
-	char scanData[4096];
-	std::string status = "";
-	std::string scanInfo = "";
-	bool scanCompleted = false;
-	bool noVst3 = false;
-
-	for (;;) {
-		size_t len = os_process_pipe_read(vst3ScanPipe, reinterpret_cast<uint8_t *>(data), sizeof(data));
-		if (len == 0) {
-			blog(LOG_ERROR, "[VST3 Scanner] Pipe closed before result");
-			break;
+	blog(LOG_DEBUG, "[VST3 Scanner] Available plugins:");
+	for (const auto &plugin : list->pluginList) {
+		if (!plugin.isFX) {
+			continue;
 		}
-
-		status.append(data, len);
-
-		scanCompleted = status.find("VST3_SCAN_DONE\n") != std::string::npos ||
-				status.find("VST3_SCAN_DONE\r\n") != std::string::npos;
-
-		noVst3 = status.find("NO_VST3\n") != std::string::npos ||
-			 status.find("NO_VST3\r\n") != std::string::npos;
-
-		if (scanCompleted || noVst3) {
-			break;
-		}
+		blog(LOG_DEBUG, "[VST3 Scanner]   %s", plugin.name.c_str());
 	}
+}
 
-	bool ready = false;
-	if (noVst3) {
-		list->pluginList.clear();
-		list->classCount.clear();
-		ready = true;
-	} else if (scanCompleted) {
-		ready = vst3JSONLoad();
-		if (!ready) {
-			blog(LOG_ERROR, "[VST3 Scanner] Failed to load VST3 list");
-		}
-	}
+static void runVst3Scan(obs_source_t *src, std::string configDir, std::string jsonPath, bool forceRescan)
+{
+	using clock = std::chrono::steady_clock;
+	const auto start = clock::now();
 
-	if (ready) {
-		blog(LOG_DEBUG, "[VST3 Scanner] Available plugins:");
-		for (const auto &plugin : list->pluginList) {
-			if (!plugin.isFX) {
-				continue;
+	bool completedInProcess = false;
+
+	if (!forceRescan) {
+		const VST3DiscoveredMap discovered = list->discoverVST3Modules();
+		if (discovered.empty()) {
+			list->pluginList.clear();
+			list->classCount.clear();
+			list->emptyModules.clear();
+			if (!jsonPath.empty() && os_file_exists(jsonPath.c_str())) {
+				list->saveCache(jsonPath);
 			}
-			blog(LOG_DEBUG, "[VST3 Scanner]   %s", plugin.name.c_str());
+			blog(LOG_INFO, "OBS-VST3: install VST3s before using this plugin.");
+			completedInProcess = true;
+		} else {
+			std::unordered_map<std::string, ModuleCache> cachedModules;
+			VST3DiscoveredMap cachedEmpty;
+			int64_t cacheVersion = 0;
+			const bool cacheLoaded =
+				VST3Scanner::loadCache(jsonPath, cachedModules, cachedEmpty, cacheVersion);
+
+			bool needsScanner = !cacheLoaded || cacheVersion < kVst3CacheVersion;
+			bool hadRemoved = false;
+
+			if (!needsScanner) {
+				for (const auto &[path, m] : cachedModules) {
+					auto it = discovered.find(path);
+					if (it == discovered.end()) {
+						hadRemoved = true;
+						continue;
+					}
+					if (m.discardable || !m.hasFingerprint || m.fingerprint != it->second) {
+						needsScanner = true;
+						break;
+					}
+				}
+			}
+
+			if (!needsScanner) {
+				for (const auto &[path, fp] : cachedEmpty) {
+					auto it = discovered.find(path);
+					if (it == discovered.end()) {
+						hadRemoved = true;
+						continue;
+					}
+					if (fp != it->second) {
+						needsScanner = true;
+						break;
+					}
+				}
+			}
+
+			if (!needsScanner) {
+				for (const auto &[path, fp] : discovered) {
+					(void)fp;
+					if (!cachedModules.count(path) && !cachedEmpty.count(path)) {
+						needsScanner = true;
+						break;
+					}
+				}
+			}
+
+			if (!needsScanner) {
+				list->pluginList.clear();
+				list->classCount.clear();
+				list->emptyModules.clear();
+
+				for (auto &[path, m] : cachedModules) {
+					if (!discovered.count(path)) {
+						continue;
+					}
+					for (auto &classInfo : m.classes) {
+						++list->classCount[path];
+						list->pluginList.push_back(std::move(classInfo));
+					}
+				}
+				for (const auto &[path, fp] : cachedEmpty) {
+					if (discovered.count(path)) {
+						list->emptyModules.emplace(path, fp);
+					}
+				}
+
+				list->sort();
+
+				if (hadRemoved && !configDir.empty() && !jsonPath.empty()) {
+					os_mkdirs(configDir.c_str());
+					list->saveCache(jsonPath);
+				}
+
+				size_t effectCount = 0;
+				for (const auto &plugin : list->pluginList) {
+					if (plugin.isFX) {
+						++effectCount;
+					}
+				}
+
+				const auto ms =
+					std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start)
+						.count();
+				blog(LOG_INFO,
+				     "[VST3 Scanner] Warm-boot cache hit%s in %lld ms, found %zu plugins (0 scanner processes spawned)",
+				     hadRemoved ? " (pruned removed plugins)" : "", static_cast<long long>(ms),
+				     effectCount);
+				logAvailableFxPlugins();
+				completedInProcess = true;
+			}
 		}
 	}
 
-	for (;;) {
-		size_t len =
-			os_process_pipe_read_err(vst3ScanPipe, reinterpret_cast<uint8_t *>(scanData), sizeof(scanData));
-		if (len == 0) {
-			break;
+	if (!completedInProcess) {
+		if (!configDir.empty()) {
+			os_mkdirs(configDir.c_str());
 		}
-		scanInfo.append(scanData, len);
-	}
-	blog(LOG_INFO, "%s", scanInfo.c_str());
 
-	os_process_pipe_destroy(vst3ScanPipe);
-	vst3ScanPipe = nullptr;
+		os_process_pipe_t *pipe = start_pipe(jsonPath.c_str(), forceRescan);
+		if (!pipe) {
+			blog(LOG_ERROR, "[VST3 Scanner] Could not start scanner");
+		} else {
+			char data[64];
+			char scanData[4096];
+			std::string status = "";
+			std::string scanInfo = "";
+			bool scanCompleted = false;
+			bool noVst3 = false;
+
+			for (;;) {
+				size_t len = os_process_pipe_read(pipe, reinterpret_cast<uint8_t *>(data), sizeof(data));
+				if (len == 0) {
+					blog(LOG_ERROR, "[VST3 Scanner] Pipe closed before result");
+					break;
+				}
+
+				status.append(data, len);
+
+				scanCompleted = status.find("VST3_SCAN_DONE\n") != std::string::npos ||
+						status.find("VST3_SCAN_DONE\r\n") != std::string::npos;
+
+				noVst3 = status.find("NO_VST3\n") != std::string::npos ||
+					 status.find("NO_VST3\r\n") != std::string::npos;
+
+				if (scanCompleted || noVst3) {
+					break;
+				}
+			}
+
+			bool ready = false;
+			if (noVst3) {
+				list->pluginList.clear();
+				list->classCount.clear();
+				list->emptyModules.clear();
+				ready = true;
+			} else if (scanCompleted) {
+				ready = vst3JSONLoad(jsonPath);
+				if (!ready) {
+					blog(LOG_ERROR, "[VST3 Scanner] Failed to load VST3 list");
+				}
+			}
+
+			if (ready) {
+				logAvailableFxPlugins();
+			}
+
+			for (;;) {
+				size_t len = os_process_pipe_read_err(pipe, reinterpret_cast<uint8_t *>(scanData),
+								      sizeof(scanData));
+				if (len == 0) {
+					break;
+				}
+				scanInfo.append(scanData, len);
+			}
+			if (!scanInfo.empty()) {
+				blog(LOG_INFO, "%s", scanInfo.c_str());
+			}
+
+			os_process_pipe_destroy(pipe);
+		}
+	}
 
 	vst3ScanDone.store(true, std::memory_order_release);
 	if (src) {
@@ -316,32 +419,41 @@ static void getScanResult(obs_source_t *src)
 	}
 }
 
-bool retrieveVst3List(obs_source_t *src)
+static bool retrieveVst3ListInternal(obs_source_t *src, bool forceRescan)
 {
 	vst3ScanDone.store(false, std::memory_order_relaxed);
 	list = new VST3Scanner();
-	if (!list->hasVST3()) {
-		vst3ScanDone.store(true, std::memory_order_release);
-		blog(LOG_INFO, "OBS-VST3: install VST3s before using this plugin.");
-		return false;
-	}
-	char *path = obs_module_config_path(nullptr);
-	os_mkdirs(path);
-	bfree(path);
 
+	std::string configDir;
+	char *dir = obs_module_config_path(nullptr);
+	if (dir) {
+		configDir = dir;
+		bfree(dir);
+	}
+
+	std::string jsonPath;
 	char *filepath = obs_module_config_path("vst3list.json");
+	if (filepath) {
+		jsonPath = filepath;
+		bfree(filepath);
+	}
 
-	vst3ScanPipe = start_pipe(filepath);
-	bfree(filepath);
-	if (!vst3ScanPipe) {
-		blog(LOG_ERROR, "[VST3 Scanner] Could not start scanner");
+	if (jsonPath.empty()) {
+		blog(LOG_ERROR, "[VST3 Scanner] Could not resolve vst3list.json path");
 		vst3ScanDone.store(true, std::memory_order_release);
 		return false;
 	}
 
-	vst3ScanThread = std::thread(getScanResult, obs_source_get_ref(src));
+	obs_source_t *srcRef = src ? obs_source_get_ref(src) : nullptr;
+	vst3ScanThread =
+		std::thread(runVst3Scan, srcRef, std::move(configDir), std::move(jsonPath), forceRescan);
 
 	return true;
+}
+
+bool retrieveVst3List(obs_source_t *src)
+{
+	return retrieveVst3ListInternal(src, false);
 }
 
 void freeVst3List()
@@ -504,7 +616,6 @@ static void vst3Destroy(void *data)
 			deque_free(&filterData->sidechainInputBuffers[i]);
 		}
 	}
-	bfree(filterData->copyBuffers[0]);
 	bfree(filterData->sidechainCopyBuffers[0]);
 	deque_free(&filterData->infoBuffer);
 	da_free(filterData->outputData);
@@ -598,14 +709,8 @@ static bool createVST3Plugin(Vst3AudioData *filterData)
 		infovst3("Plugin %s was successfully initialized.", raw->name.c_str());
 	}
 
-	// not all VST3s have a GUI!
-	if (!raw->createView()) {
-		infovst3("Failed to create editor view for plugin at: %s", vst3Path.c_str());
-		filterData->noview.store(true, std::memory_order_relaxed);
-	} else {
-		filterData->noview.store(false, std::memory_order_relaxed);
-		infovst3("Plugin %s has a GUI.", raw->name.c_str());
-	}
+	// Defer editor view creation until the user explicitly opens the plugin GUI.
+	filterData->noview.store(raw->editController == nullptr, std::memory_order_relaxed);
 
 	auto plugin = std::shared_ptr<VST3Plugin>(raw, [](VST3Plugin *p) {
 		if (p) {
@@ -733,7 +838,7 @@ static void vst3Update(void *data, obs_data_t *settings)
 		filterData->vst3Id = vst3PluginId;
 		filterData->lastInitFailed = false;
 
-		if (vst3ScanDone.load(std::memory_order_acquire) && !list->getPathById(vst3PluginId).empty()) {
+		if (vst3ScanDone.load(std::memory_order_acquire) && list && !list->getPathById(vst3PluginId).empty()) {
 			filterData->vst3Path = list->getPathById(vst3PluginId);
 			filterData->vst3Name = list->getNameById(vst3PluginId);
 		} else {
@@ -808,11 +913,9 @@ static void *vst3Create(obs_data_t *settings, obs_source_t *filter)
 
 	filterData->latency = kBufferSizeMilliseconds * 1000000000LL / 1000;
 
-	filterData->copyBuffers[0] = static_cast<float *>(bmalloc(frames * channels * sizeof(float)));
 	filterData->sidechainCopyBuffers[0] = static_cast<float *>(bmalloc(frames * channels * sizeof(float)));
 
 	for (size_t c = 1; c < channels; ++c) {
-		filterData->copyBuffers[c] = filterData->copyBuffers[c - 1] + frames;
 		filterData->sidechainCopyBuffers[c] = filterData->sidechainCopyBuffers[c - 1] + frames;
 	}
 
@@ -861,82 +964,97 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 {
 	const int numberChannels = static_cast<int>(filterData->channels);
 	const int sidechainNumberChannels = plugin->sidechainNumberChannels;
-	const int frames = static_cast<int>(filterData->frames);
 	const size_t segmentSize = filterData->frames * sizeof(float);
 	const bool hasSidechain = filterData->hasSidechain.load(std::memory_order_relaxed);
 	const bool sidechainEnabled = filterData->sidechainEnabled.load(std::memory_order_relaxed);
 
-	if (hasSidechain && sidechainEnabled) {
-		std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
-		for (int i = 0; i < numberChannels; ++i) {
-			if (filterData->sidechainInputBuffers[i].size < segmentSize) {
-				deque_push_back_zero(&filterData->sidechainInputBuffers[i], segmentSize);
-			}
-		}
-	}
-
-	for (int i = 0; i < numberChannels; ++i) {
-		deque_pop_front(&filterData->inputBuffers[i], filterData->copyBuffers[i],
-				filterData->frames * sizeof(float));
-	}
-
-	if (hasSidechain && sidechainEnabled) {
-		std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
-		for (int i = 0; i < numberChannels; ++i) {
-			deque_pop_front(&filterData->sidechainInputBuffers[i], filterData->sidechainCopyBuffers[i],
-					filterData->frames * sizeof(float));
-		}
-	}
-
+	// Pop directly from input ring buffers into the VST3 plugin's input channel buffers.
 	for (int ch = 0; ch < numberChannels; ++ch) {
-		auto *inputBuffers = filterData->copyBuffers[ch];
-		float *vstInputBuffers = plugin->channelBuffer32(Steinberg::Vst::kInput, ch);
-		if (inputBuffers && vstInputBuffers) {
-			memcpy(vstInputBuffers, inputBuffers, frames * sizeof(float));
-		}
-	}
-
-	if (hasSidechain) {
-		for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
-			float *vstSidechainInputBuffers = plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
-			if (vstSidechainInputBuffers) {
-				memset(vstSidechainInputBuffers, 0, segmentSize);
-			}
-		}
+		float *vstInputBuffer = plugin->channelBuffer32(Steinberg::Vst::kInput, ch);
+		deque_pop_front(&filterData->inputBuffers[ch], vstInputBuffer, segmentSize);
 	}
 
 	if (hasSidechain && sidechainEnabled) {
 		const bool needsResampling =
-			filterData->channels != static_cast<size_t>(plugin->sidechainNumberChannels) &&
-			(plugin->sidechainNumberChannels == 1 || plugin->sidechainNumberChannels == 2);
+			filterData->channels != static_cast<size_t>(sidechainNumberChannels) &&
+			(sidechainNumberChannels == 1 || sidechainNumberChannels == 2);
 		auto sidechainResampler = std::atomic_load(&filterData->sidechainResampler);
+
 		if (needsResampling && sidechainResampler) {
+			{
+				std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
+				for (int i = 0; i < numberChannels; ++i) {
+					if (filterData->sidechainInputBuffers[i].size < segmentSize) {
+						deque_push_back_zero(&filterData->sidechainInputBuffers[i],
+								     segmentSize);
+					}
+					deque_pop_front(&filterData->sidechainInputBuffers[i],
+							filterData->sidechainCopyBuffers[i], segmentSize);
+				}
+			}
+
 			uint8_t *resampled[2] = {nullptr, nullptr};
-			uint32_t outputResamplerFrames;
-			uint64_t timestampOffset;
+			uint32_t outputResamplerFrames = 0;
+			uint64_t timestampOffset = 0;
 
 			if (audio_resampler_resample(sidechainResampler.get(), resampled, &outputResamplerFrames,
 						     &timestampOffset,
 						     (const uint8_t **)filterData->sidechainCopyBuffers,
 						     static_cast<uint32_t>(filterData->frames))) {
+				const size_t copyFrames = (std::min)(static_cast<size_t>(outputResamplerFrames),
+								     filterData->frames);
 				for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
 					auto *inputBuffers = reinterpret_cast<float *>(resampled[ch]);
 					float *vstSidechainInputBuffers =
 						plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
-					if (inputBuffers && vstSidechainInputBuffers) {
-						memcpy(vstSidechainInputBuffers, inputBuffers,
-						       outputResamplerFrames * sizeof(float));
+					if (vstSidechainInputBuffers) {
+						if (inputBuffers && copyFrames > 0) {
+							memcpy(vstSidechainInputBuffers, inputBuffers,
+							       copyFrames * sizeof(float));
+						}
+						if (copyFrames < filterData->frames) {
+							memset(vstSidechainInputBuffers + copyFrames, 0,
+							       (filterData->frames - copyFrames) * sizeof(float));
+						}
+					}
+				}
+			} else {
+				for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
+					float *vstSidechainInputBuffers =
+						plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
+					if (vstSidechainInputBuffers) {
+						memset(vstSidechainInputBuffers, 0, segmentSize);
 					}
 				}
 			}
 		} else {
-			for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
-				float *inputBuffers = filterData->sidechainCopyBuffers[ch];
-				float *vstSidechainInputBuffers =
-					plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
-				if (inputBuffers && vstSidechainInputBuffers) {
-					memcpy(vstSidechainInputBuffers, inputBuffers, frames * sizeof(float));
+			{
+				std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
+				for (int i = 0; i < numberChannels; ++i) {
+					if (filterData->sidechainInputBuffers[i].size < segmentSize) {
+						deque_push_back_zero(&filterData->sidechainInputBuffers[i],
+								     segmentSize);
+					}
+					float *vstSidechainInputBuffer =
+						(i < sidechainNumberChannels)
+							? plugin->auxChannelBuffer32(Steinberg::Vst::kInput, i)
+							: nullptr;
+					deque_pop_front(&filterData->sidechainInputBuffers[i], vstSidechainInputBuffer,
+							segmentSize);
 				}
+			}
+			for (int ch = numberChannels; ch < sidechainNumberChannels; ++ch) {
+				float *vstSidechainInputBuffer = plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
+				if (vstSidechainInputBuffer) {
+					memset(vstSidechainInputBuffer, 0, segmentSize);
+				}
+			}
+		}
+	} else if (hasSidechain) {
+		for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
+			float *vstSidechainInputBuffers = plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
+			if (vstSidechainInputBuffers) {
+				memset(vstSidechainInputBuffers, 0, segmentSize);
 			}
 		}
 	}
@@ -946,21 +1064,19 @@ static inline void process(struct Vst3AudioData *filterData, const std::shared_p
 {
 	const int numberChannels = static_cast<int>(filterData->channels);
 	const int frames = static_cast<int>(filterData->frames);
+	const size_t segmentSize = filterData->frames * sizeof(float);
 
 	preprocessInput(filterData, plugin);
 	plugin->process(frames);
 
+	// Push directly from VST3 output channel buffers into output ring buffers.
 	for (int ch = 0; ch < numberChannels; ++ch) {
-		auto *outputBuffers = reinterpret_cast<uint8_t *>(filterData->copyBuffers[ch]);
-		float *vstOutputBuffers = plugin->channelBuffer32(Steinberg::Vst::kOutput, ch);
-		if (outputBuffers && vstOutputBuffers) {
-			memcpy(outputBuffers, vstOutputBuffers, frames * sizeof(float));
+		float *vstOutputBuffer = plugin->channelBuffer32(Steinberg::Vst::kOutput, ch);
+		if (vstOutputBuffer) {
+			deque_push_back(&filterData->outputBuffers[ch], vstOutputBuffer, segmentSize);
+		} else {
+			deque_push_back_zero(&filterData->outputBuffers[ch], segmentSize);
 		}
-	}
-
-	for (size_t i = 0; i < filterData->channels; ++i) {
-		deque_push_back(&filterData->outputBuffers[i], filterData->copyBuffers[i],
-				filterData->frames * sizeof(float));
 	}
 }
 
@@ -1027,7 +1143,6 @@ static struct obs_audio_data *vst3FilterAudio(void *data, struct obs_audio_data 
 	}
 
 	filterData->runningSampleCount += info.frames;
-	filterData->systemTime = os_gettime_ns();
 	filterData->outputAudio.frames = info.frames;
 	filterData->outputAudio.timestamp = info.timestamp - filterData->latency;
 	return &filterData->outputAudio;
@@ -1181,6 +1296,12 @@ static bool vst3_show_gui_callback(obs_properties_t *props, obs_property_t *p, v
 	}
 
 	if (!plugin->isEditorVisible()) {
+		if (!plugin->view && !plugin->createView()) {
+			infovst3("Failed to create editor view for plugin at: %s", filterData->vst3Path.c_str());
+			filterData->noview.store(true, std::memory_order_relaxed);
+			obs_source_update_properties(filterData->context);
+			return false;
+		}
 		plugin->showEditor();
 	} else {
 		plugin->hideEditor();
@@ -1262,7 +1383,7 @@ static bool vst3_rescan_callback(obs_properties_t *props, obs_property_t *proper
 	}
 
 	freeVst3List();
-	retrieveVst3List(source);
+	retrieveVst3ListInternal(source, true);
 
 	if (!vst3ScanDone.load(std::memory_order_acquire)) {
 		obs_property_set_enabled(obs_properties_get(props, S_PLUGIN), false);
@@ -1290,7 +1411,7 @@ static obs_properties_t *vst3Properties(void *data)
 
 	const bool scanDone = vst3ScanDone.load(std::memory_order_acquire);
 
-	if (scanDone) {
+	if (scanDone && list) {
 		for (const auto &plugin : list->pluginList) {
 			if (!plugin.isFX) {
 				continue;

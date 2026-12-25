@@ -48,6 +48,20 @@ private:
 	OBSVolMeter obsVolumeMeter;
 
 	static QPointer<QTimer> updateTimer;
+	static bool globalPaused;
+	static int activeMeterCount;
+	static void updateGlobalTimerState();
+
+	bool meterActive{false};
+	bool dirtyVisual{true};
+	int lastPaintedPeak[MAX_AUDIO_CHANNELS]{};
+	int lastPaintedMag[MAX_AUDIO_CHANNELS]{};
+	int lastPaintedPeakHold[MAX_AUDIO_CHANNELS]{};
+	bool lastPaintedClipping{false};
+	bool lastPaintedMuted{false};
+
+	void syncSuspendedState();
+	bool checkVisualChanged();
 
 	static void obsVolMeterChanged(void *data, const float magnitude[MAX_AUDIO_CHANNELS],
 				       const float peak[MAX_AUDIO_CHANNELS], const float inputPeak[MAX_AUDIO_CHANNELS]);
@@ -137,6 +151,8 @@ private:
 	bool useDisabledColors{false};
 
 public:
+	static void setGlobalPaused(bool paused);
+
 	explicit VolumeMeter(QWidget *parent = nullptr, obs_source_t *source = nullptr);
 	~VolumeMeter();
 
@@ -201,6 +217,8 @@ public:
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 private slots:
 	void onSourceDestroyed() { deleteLater(); }

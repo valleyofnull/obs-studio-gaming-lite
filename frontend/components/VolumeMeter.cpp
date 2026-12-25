@@ -7,9 +7,106 @@
 #include <QStyleOption>
 #include <QTimer>
 
+#include <QSet>
+
 #include "moc_VolumeMeter.cpp"
 
 QPointer<QTimer> VolumeMeter::updateTimer = nullptr;
+bool VolumeMeter::globalPaused = false;
+int VolumeMeter::activeMeterCount = 0;
+
+namespace {
+QSet<VolumeMeter *> &registeredVolumeMeters()
+{
+	static QSet<VolumeMeter *> meters;
+	return meters;
+}
+} // namespace
+
+void VolumeMeter::updateGlobalTimerState()
+{
+	if (!updateTimer)
+		return;
+	if (activeMeterCount > 0) {
+		if (!updateTimer->isActive())
+			updateTimer->start(33);
+	} else {
+		if (updateTimer->isActive())
+			updateTimer->stop();
+	}
+}
+
+void VolumeMeter::setGlobalPaused(bool paused)
+{
+	if (globalPaused == paused)
+		return;
+	globalPaused = paused;
+	for (VolumeMeter *meter : registeredVolumeMeters()) {
+		if (meter)
+			meter->syncSuspendedState();
+	}
+	updateGlobalTimerState();
+}
+
+void VolumeMeter::syncSuspendedState()
+{
+	const QWidget *topWin = window();
+	const bool winVisible = isVisible() && (!topWin || !topWin->isMinimized());
+	const bool shouldRun = winVisible && !globalPaused;
+
+	if (shouldRun != meterActive) {
+		meterActive = shouldRun;
+		activeMeterCount += shouldRun ? 1 : -1;
+		if (activeMeterCount < 0)
+			activeMeterCount = 0;
+		obs_volmeter_set_suspended(obsVolumeMeter, !shouldRun);
+		if (shouldRun) {
+			resetLevels();
+			dirtyVisual = true;
+		}
+		updateGlobalTimerState();
+	}
+}
+
+bool VolumeMeter::checkVisualChanged()
+{
+	if (dirtyVisual) {
+		dirtyVisual = false;
+		return true;
+	}
+
+	QMutexLocker locker(&dataMutex);
+	const int chCount = std::clamp(displayNrAudioChannels, 1, MAX_AUDIO_CHANNELS);
+	const bool currentlyIdle = (currentLastUpdateTime == 0);
+	bool changed = (lastPaintedClipping != clipping) || (lastPaintedMuted != muted);
+
+	for (int ch = 0; ch < chCount; ch++) {
+		int p = currentlyIdle ? -1000 : int(std::round(displayPeak[ch] * 2.0f));
+		int m = currentlyIdle ? -1000 : int(std::round(displayMagnitude[ch] * 2.0f));
+		int h = currentlyIdle ? -1000 : int(std::round(displayPeakHold[ch] * 2.0f));
+		if (p != lastPaintedPeak[ch] || m != lastPaintedMag[ch] || h != lastPaintedPeakHold[ch]) {
+			lastPaintedPeak[ch] = p;
+			lastPaintedMag[ch] = m;
+			lastPaintedPeakHold[ch] = h;
+			changed = true;
+		}
+	}
+	lastPaintedClipping = clipping;
+	lastPaintedMuted = muted;
+	return changed;
+}
+
+void VolumeMeter::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	syncSuspendedState();
+}
+
+void VolumeMeter::hideEvent(QHideEvent *event)
+{
+	QWidget::hideEvent(event);
+	syncSuspendedState();
+}
 
 namespace {
 constexpr int INDICATOR_THICKNESS = 3;
@@ -329,17 +426,23 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 	destroyedSignal =
 		OBSSignal(obs_source_get_signal_handler(source), "destroy", &VolumeMeter::obsSourceDestroyed, this);
 
+	registeredVolumeMeters().insert(this);
+	obs_volmeter_set_suspended(obsVolumeMeter, true);
+
 	if (!updateTimer) {
 		updateTimer = new QTimer(qApp);
-		updateTimer->setTimerType(Qt::PreciseTimer);
-		updateTimer->start(16);
+		updateTimer->setTimerType(Qt::CoarseTimer);
+		updateTimer->setInterval(33);
 	}
 
 	connect(updateTimer, &QTimer::timeout, this, [this]() {
+		if (!meterActive)
+			return;
 		if (needLayoutChange()) {
 			doLayout();
+			dirtyVisual = true;
 			update();
-		} else {
+		} else if (checkVisualChanged()) {
 			update(getBarRect());
 		}
 	});
@@ -347,6 +450,7 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 	connect(App(), &OBSApp::StyleChanged, this, [this]() {
 		updateTickLabelTokenSize();
 		updateBackgroundCache(true);
+		dirtyVisual = true;
 		doLayout();
 	});
 
@@ -357,6 +461,13 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 
 VolumeMeter::~VolumeMeter()
 {
+	registeredVolumeMeters().remove(this);
+	if (meterActive) {
+		meterActive = false;
+		if (activeMeterCount > 0)
+			activeMeterCount--;
+		updateGlobalTimerState();
+	}
 	obs_volmeter_remove_callback(obsVolumeMeter, obsVolMeterChanged, this);
 	obs_volmeter_detach_source(obsVolumeMeter);
 }
@@ -577,7 +688,9 @@ inline void VolumeMeter::calculateBallistics(uint64_t ts, qreal timeSinceLastRed
 {
 	QMutexLocker locker(&dataMutex);
 
-	for (int channelNr = 0; channelNr < MAX_AUDIO_CHANNELS; channelNr++) {
+	const int chCount = std::clamp(displayNrAudioChannels > 0 ? displayNrAudioChannels : channels, 1,
+				       MAX_AUDIO_CHANNELS);
+	for (int channelNr = 0; channelNr < chCount; channelNr++) {
 		calculateBallisticsForChannel(channelNr, ts, timeSinceLastRedraw);
 	}
 }

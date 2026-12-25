@@ -18,6 +18,7 @@
 ******************************************************************************/
 
 #include "OBSBasic.hpp"
+#include <components/VolumeMeter.hpp>
 #include "OBSBasicStats.hpp"
 
 #include <dialogs/LogUploadDialog.hpp>
@@ -590,6 +591,10 @@ void OBSBasic::SetShowing(bool showing)
 		}
 		QTimer::singleShot(0, this, &OBSBasic::hide);
 
+		VolumeMeter::setGlobalPaused(true);
+		if (cpuUsageTimer)
+			cpuUsageTimer->stop();
+
 		if (previewEnabled) {
 			EnablePreviewDisplay(false);
 		}
@@ -603,6 +608,10 @@ void OBSBasic::SetShowing(bool showing)
 			showHide->setText(QTStr("Basic.SystemTray.Hide"));
 		}
 		QTimer::singleShot(0, this, &OBSBasic::show);
+
+		VolumeMeter::setGlobalPaused(false);
+		if (cpuUsageTimer)
+			cpuUsageTimer->start(3000);
 
 		if (previewEnabled) {
 			EnablePreviewDisplay(true);

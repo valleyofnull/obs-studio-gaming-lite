@@ -74,6 +74,7 @@ bool opt_allow_opengl = false;
 bool opt_always_on_top = false;
 bool opt_disable_updater = false;
 bool opt_disable_missing_files_check = false;
+bool opt_enable_profiler = false;
 string opt_starting_collection;
 string opt_starting_profile;
 string opt_starting_scene;
@@ -693,6 +694,12 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 
 		prof.Stop();
 
+		/* Stop continuous runtime profiler after startup unless --enable-profiler
+		 * was requested, avoiding ~2000 allocs/sec & cross-thread root_mutex contention. */
+		if (!opt_enable_profiler) {
+			profiler_stop();
+		}
+
 		ret = program.exec();
 
 	} catch (const char *error) {
@@ -1024,6 +1031,9 @@ int main(int argc, char *argv[])
 
 		} else if (arg_is(argv[i], "--disable-missing-files-check", nullptr)) {
 			opt_disable_missing_files_check = true;
+
+		} else if (arg_is(argv[i], "--enable-profiler", nullptr)) {
+			opt_enable_profiler = true;
 
 		} else if (arg_is(argv[i], "--steam", nullptr)) {
 			steam = true;

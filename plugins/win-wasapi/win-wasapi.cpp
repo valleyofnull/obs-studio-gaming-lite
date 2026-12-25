@@ -173,7 +173,8 @@ class WASAPISource {
 	bool hooked = false;
 
 	bool previouslyFailed = false;
-	WinHandle reconnectThread = NULL;
+	PTP_TIMER reconnectTimer = nullptr;
+	std::atomic<bool> reconnectActive{false};
 
 	class CallbackStartCapture : public ARtwqAsyncCallback {
 	public:
@@ -232,7 +233,8 @@ class WASAPISource {
 
 	vector<BYTE> silence;
 
-	static DWORD WINAPI ReconnectThread(LPVOID param);
+	static void CALLBACK ReconnectTimerCallback(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_TIMER timer);
+	void ScheduleReconnect();
 	static DWORD WINAPI CaptureThread(LPVOID param);
 
 	bool ProcessCaptureData();
@@ -420,6 +422,8 @@ WASAPISource::WASAPISource(obs_data_t *settings, obs_source_t *source_, SourceTy
 		}
 	}
 
+	reconnectTimer = CreateThreadpoolTimer(WASAPISource::ReconnectTimerCallback, this, nullptr);
+
 	auto notify = GetNotify();
 	if (notify) {
 		notify->AddDefaultDeviceChangedCallback(this, std::bind(&WASAPISource::SetDefaultDevice, this,
@@ -439,9 +443,42 @@ void WASAPISource::Start()
 	}
 }
 
+void WASAPISource::ScheduleReconnect()
+{
+	SetEvent(reconnectSignal);
+	if (!reconnectTimer || !reconnectActive.load(std::memory_order_acquire))
+		return;
+	if (WaitForSingleObject(stopSignal, 0) == WAIT_OBJECT_0)
+		return;
+
+	ULARGE_INTEGER ul;
+	ul.QuadPart = reconnectDuration > 0 ? (ULONGLONG)(-(LONGLONG)reconnectDuration * 10000LL) : (ULONGLONG)(-1LL);
+	FILETIME ft;
+	ft.dwLowDateTime = ul.LowPart;
+	ft.dwHighDateTime = ul.HighPart;
+	SetThreadpoolTimer(reconnectTimer, &ft, 0, 0);
+}
+
+void CALLBACK WASAPISource::ReconnectTimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER)
+{
+	WASAPISource *source = static_cast<WASAPISource *>(context);
+	if (!source->reconnectActive.load(std::memory_order_acquire))
+		return;
+	if (WaitForSingleObject(source->stopSignal, 0) == WAIT_OBJECT_0)
+		return;
+	ResetEvent(source->reconnectSignal);
+	source->Start();
+}
+
 void WASAPISource::Stop()
 {
+	reconnectActive.store(false, std::memory_order_release);
 	SetEvent(stopSignal);
+
+	if (reconnectTimer) {
+		SetThreadpoolTimer(reconnectTimer, nullptr, 0, 0);
+		WaitForThreadpoolTimerCallbacks(reconnectTimer, TRUE);
+	}
 
 	blog(LOG_INFO, "WASAPI: Device '%s' Terminated", device_name.c_str());
 
@@ -449,18 +486,14 @@ void WASAPISource::Stop()
 		SetEvent(receiveSignal);
 	}
 
-	if (reconnectThread.Valid()) {
-		WaitForSingleObject(idleSignal, INFINITE);
-	} else {
-		const HANDLE sigs[] = {reconnectSignal, idleSignal};
-		WaitForMultipleObjects(_countof(sigs), sigs, false, INFINITE);
-	}
+	const HANDLE sigs[] = {reconnectSignal, idleSignal};
+	WaitForMultipleObjects(_countof(sigs), sigs, false, INFINITE);
 
 	SetEvent(exitSignal);
 
-	if (reconnectThread.Valid()) {
-		SetEvent(reconnectExitSignal);
-		WaitForSingleObject(reconnectThread, INFINITE);
+	if (reconnectTimer) {
+		CloseThreadpoolTimer(reconnectTimer);
+		reconnectTimer = nullptr;
 	}
 
 	if (rtwq_supported) {
@@ -610,18 +643,18 @@ void WASAPISource::OnWindowChanged(obs_data_t *settings)
 
 void WASAPISource::Activate()
 {
-	if (!reconnectThread.Valid()) {
-		ResetEvent(reconnectExitSignal);
-		reconnectThread = CreateThread(nullptr, 0, WASAPISource::ReconnectThread, this, 0, nullptr);
+	reconnectActive.store(true, std::memory_order_release);
+	if (WaitForSingleObject(reconnectSignal, 0) == WAIT_OBJECT_0) {
+		ScheduleReconnect();
 	}
 }
 
 void WASAPISource::Deactivate()
 {
-	if (reconnectThread.Valid()) {
-		SetEvent(reconnectExitSignal);
-		WaitForSingleObject(reconnectThread, INFINITE);
-		reconnectThread = NULL;
+	reconnectActive.store(false, std::memory_order_release);
+	if (reconnectTimer) {
+		SetThreadpoolTimer(reconnectTimer, nullptr, 0, 0);
+		WaitForThreadpoolTimerCallbacks(reconnectTimer, TRUE);
 	}
 }
 
@@ -977,42 +1010,6 @@ bool WASAPISource::TryInitialize()
 	return success;
 }
 
-DWORD WINAPI WASAPISource::ReconnectThread(LPVOID param)
-{
-	os_set_thread_name("win-wasapi: reconnect thread");
-
-	WASAPISource *source = (WASAPISource *)param;
-
-	const HANDLE sigs[] = {
-		source->reconnectExitSignal,
-		source->reconnectSignal,
-	};
-
-	const HANDLE reconnect_sigs[] = {
-		source->reconnectExitSignal,
-		source->stopSignal,
-	};
-
-	bool exit = false;
-	while (!exit) {
-		const DWORD ret = WaitForMultipleObjects(_countof(sigs), sigs, false, INFINITE);
-		switch (ret) {
-		case WAIT_OBJECT_0:
-			exit = true;
-			break;
-		default:
-			assert(ret == (WAIT_OBJECT_0 + 1));
-			if (source->reconnectDuration > 0) {
-				WaitForMultipleObjects(_countof(reconnect_sigs), reconnect_sigs, false,
-						       source->reconnectDuration);
-			}
-			source->Start();
-		}
-	}
-
-	return 0;
-}
-
 bool WASAPISource::ProcessCaptureData()
 {
 	HRESULT res;
@@ -1244,7 +1241,7 @@ DWORD WINAPI WASAPISource::CaptureThread(LPVOID param)
 				signal_handler_signal(sh, "unhooked", &data);
 				calldata_free(&data);
 			}
-			SetEvent(source->reconnectSignal);
+			source->ScheduleReconnect();
 		}
 	}
 
@@ -1306,7 +1303,7 @@ void WASAPISource::OnStartCapture()
 				     obs_source_get_name(source));
 			}
 			reconnectDuration = RECONNECT_INTERVAL;
-			SetEvent(reconnectSignal);
+			ScheduleReconnect();
 		}
 	}
 }
@@ -1354,7 +1351,7 @@ void WASAPISource::OnSampleReady()
 		if (reconnect) {
 			blog(LOG_INFO, "Device '%s' invalidated.  Retrying (source: %s)", device_name.c_str(),
 			     obs_source_get_name(source));
-			SetEvent(reconnectSignal);
+			ScheduleReconnect();
 			if (sourceType == SourceType::ProcessOutput && hooked) {
 				hooked = false;
 				signal_handler_t *sh = obs_source_get_signal_handler(source);

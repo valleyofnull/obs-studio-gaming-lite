@@ -459,8 +459,6 @@ void OBSBasicStatusBar::UpdateStatusBar()
 {
 	OBSBasic *main = qobject_cast<OBSBasic *>(parent());
 
-	UpdateBandwidth();
-
 	if (streamOutput) {
 		UpdateStreamTime();
 	}
@@ -469,7 +467,10 @@ void OBSBasicStatusBar::UpdateStatusBar()
 		UpdateRecordTime();
 	}
 
-	UpdateDroppedFrames();
+	if (isVisible()) {
+		UpdateBandwidth();
+		UpdateDroppedFrames();
+	}
 
 	int skipped = video_output_get_skipped_frames(obs_get_video());
 	int total = video_output_get_total_frames(obs_get_video());

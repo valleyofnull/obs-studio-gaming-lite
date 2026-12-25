@@ -59,7 +59,6 @@ struct Vst3AudioData {
 	size_t channels = 2;
 	speaker_layout layout = SPEAKERS_STEREO;
 	int64_t runningSampleCount = 0;
-	uint64_t systemTime = 0;
 	uint64_t lastTimestamp = 0;
 	uint64_t latency = 0;
 
@@ -68,8 +67,7 @@ struct Vst3AudioData {
 	struct deque outputBuffers[kMaxPreprocessorChannels];
 	struct deque sidechainInputBuffers[kMaxPreprocessorChannels];
 
-	float *copyBuffers[kMaxPreprocessorChannels];
-	float *sidechainCopyBuffers[kMaxPreprocessorChannels];
+	float *sidechainCopyBuffers[kMaxPreprocessorChannels] = {};
 
 	struct obs_audio_data outputAudio;
 	DARRAY(float) outputData;

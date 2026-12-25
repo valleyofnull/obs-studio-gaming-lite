@@ -45,7 +45,7 @@ bool obs_module_load(void)
 	}
 
 	if (!retrieveVst3List(nullptr)) {
-		blog(LOG_WARNING, "OBS-VST3: no VST3 found or scanner could not be started.");
+		blog(LOG_WARNING, "OBS-VST3: background VST3 scanner could not be started.");
 	}
 
 	register_vst3_source();

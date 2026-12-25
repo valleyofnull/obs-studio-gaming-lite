@@ -23,8 +23,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
-#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -37,131 +37,27 @@
 VST3Scanner *list;
 std::string vst3ConfigPath = "";
 
-static bool vst3CacheSave()
-{
-	if (!list) {
-		return false;
-	}
-
-	if (vst3ConfigPath.empty()) {
-		return false;
-	}
-
-	obs_data_t *root = obs_data_create();
-	obs_data_array_t *arr = obs_data_array_create();
-
-	for (const auto &p : list->pluginList) {
-		obs_data_t *obj = obs_data_create();
-		obs_data_set_string(obj, "name", p.name.c_str());
-		obs_data_set_string(obj, "id", p.id.c_str());
-		obs_data_set_string(obj, "path", p.path.c_str());
-		obs_data_set_string(obj, "pluginName", p.pluginName.c_str());
-		obs_data_set_bool(obj, "discardable", p.discardable);
-		obs_data_set_bool(obj, "isFX", p.isFX);
-		obs_data_array_push_back(arr, obj);
-		obs_data_release(obj);
-	}
-
-	obs_data_set_int(root, "version", 1);
-	obs_data_set_array(root, "plugins", arr);
-	obs_data_array_release(arr);
-
-	bool saved = obs_data_save_json_safe(root, vst3ConfigPath.c_str(), "tmp", "bak");
-	obs_data_release(root);
-
-	return saved;
-}
-
-static bool vst3CacheLoad()
-{
-	if (vst3ConfigPath.empty()) {
-		return false;
-	}
-
-	obs_data_t *root = obs_data_create_from_json_file_safe(vst3ConfigPath.c_str(), "bak");
-
-	if (!root) {
-		return false;
-	}
-
-	obs_data_array_t *jsonPluginList = obs_data_get_array(root, "plugins");
-	if (!jsonPluginList) {
-		obs_data_release(root);
-		return false;
-	}
-
-	list->pluginList.clear();
-	list->classCount.clear();
-
-	std::unordered_map<std::string, ModuleCache> modules;
-
-	size_t jsonPluginNumber = obs_data_array_count(jsonPluginList);
-	for (size_t i = 0; i < jsonPluginNumber; ++i) {
-		obs_data_t *obj = obs_data_array_item(jsonPluginList, i);
-		VST3ClassInfo classInfo;
-
-		classInfo.name = obs_data_get_string(obj, "name");
-		classInfo.id = obs_data_get_string(obj, "id");
-		classInfo.path = obs_data_get_string(obj, "path");
-		classInfo.pluginName = obs_data_get_string(obj, "pluginName");
-		classInfo.discardable = obs_data_get_bool(obj, "discardable");
-		classInfo.isFX = obs_data_get_bool(obj, "isFX");
-
-		obs_data_release(obj);
-
-		if (classInfo.path.empty()) {
-			continue;
-		}
-
-		try {
-			if (!std::filesystem::exists(std::filesystem::u8path(classInfo.path))) {
-				continue;
-			}
-		} catch (const std::filesystem::filesystem_error &e) {
-			blog(LOG_ERROR, "[VST3 Scanner] Cannot access %s: %s", classInfo.path.c_str(), e.what());
-			continue;
-		}
-
-		auto &m = modules[classInfo.path];
-		if (classInfo.discardable) {
-			m.discardable = true;
-		}
-
-		m.classes.push_back(std::move(classInfo));
-	}
-
-	obs_data_array_release(jsonPluginList);
-	obs_data_release(root);
-
-	list->updateModulesList(modules);
-
-	for (auto &[modulePath, m] : modules) {
-		// if a module has the flag kClassesDiscardable, the SDK compels us to do a full load from binary, duh ...
-		if (m.discardable) {
-			list->addModuleClasses(modulePath);
-		} else {
-			for (auto &classInfo : m.classes) {
-				list->pluginList.push_back(classInfo);
-				++list->classCount[modulePath];
-			}
-		}
-	}
-
-	list->sort();
-
-	return !list->pluginList.empty();
-}
-
-static bool scanVst3List()
+static bool scanVst3List(const VST3DiscoveredMap &discovered, bool forceRescan)
 {
 	try {
 		using clock = std::chrono::steady_clock;
 		auto start = clock::now();
 
-		bool loadedFromCache = vst3CacheLoad();
-		if (!loadedFromCache) {
-			if (!list->scanForVST3Plugins()) {
-				blog(LOG_ERROR, "[VST3 Scanner] Error when scanning for VST3.\n");
+		bool usedIncrementalCache = false;
+		if (!forceRescan) {
+			std::unordered_map<std::string, ModuleCache> cachedModules;
+			VST3DiscoveredMap cachedEmpty;
+			int64_t cacheVersion = 0;
+			if (VST3Scanner::loadCache(vst3ConfigPath, cachedModules, cachedEmpty, cacheVersion) &&
+			    cacheVersion >= kVst3CacheVersion) {
+				list->updateModulesList(cachedModules, cachedEmpty, discovered);
+				usedIncrementalCache = true;
+			}
+		}
+
+		if (!usedIncrementalCache) {
+			if (!list->scanForVST3Plugins(discovered)) {
+				blog(LOG_INFO, "[VST3 Scanner] Full scan completed with 0 audio effect plugins.\n");
 			}
 		}
 
@@ -176,10 +72,10 @@ static bool scanVst3List()
 		auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
 		fprintf(stderr, "[VST3 Scanner] %s in %lld ms, found %zu plugins\n",
-			loadedFromCache ? "Loaded cache & non-cacheable VST3s" : "Completed scan",
+			usedIncrementalCache ? "Updated cache & non-cacheable VST3s" : "Completed full scan",
 			static_cast<long long>(ms), effectCount);
 		fflush(stderr);
-		return vst3CacheSave();
+		return list->saveCache(vst3ConfigPath);
 	} catch (const std::exception &e) {
 		blog(LOG_ERROR, "[VST3 Scanner] Scan aborted by an exception: %s\n", e.what());
 		return false;
@@ -189,17 +85,19 @@ static bool scanVst3List()
 	}
 }
 
-bool retrieveVst3List()
+bool retrieveVst3List(bool forceRescan)
 {
 	list = new VST3Scanner();
-	if (!list->hasVST3()) {
-		blog(LOG_ERROR, "[VST3 Scanner] No VST3 were found\n");
+	const VST3DiscoveredMap discovered = list->discoverVST3Modules();
+	if (discovered.empty()) {
+		list->saveCache(vst3ConfigPath);
+		blog(LOG_INFO, "[VST3 Scanner] No VST3 were found\n");
 		fprintf(stdout, "NO_VST3\n");
 		fflush(stdout);
 		return false;
 	}
 
-	return scanVst3List();
+	return scanVst3List(discovered, forceRescan);
 }
 
 #ifdef _WIN32
@@ -226,14 +124,31 @@ int main(int argc, char *argv[])
 		WideCharToMultiByte(CP_UTF8, 0, argv_w[i], (int)len, argv[i], size + 1, NULL, NULL);
 		argv[i][size] = 0;
 	}
+
+	auto freeArgv = [&]() {
+		for (int i = 0; i < argc; i++) {
+			free(argv[i]);
+		}
+		free(argv);
+	};
 #endif
 	setvbuf(stderr, NULL, _IONBF, 0);
 
 	if (argc < 2 || !argv[1]) {
-		fprintf(stderr, "Usage: %s <vst3list.json>\n", argv[0]);
+		fprintf(stderr, "Usage: %s <vst3list.json> [--force]\n", argv[0]);
+#ifdef _WIN32
+		freeArgv();
+#endif
 		return EXIT_FAILURE;
 	}
 	vst3ConfigPath = argv[1];
+
+	bool forceRescan = false;
+	for (int i = 2; i < argc; ++i) {
+		if (argv[i] && strcmp(argv[i], "--force") == 0) {
+			forceRescan = true;
+		}
+	}
 
 #ifdef _WIN32
 	const auto separator = vst3ConfigPath.find_last_of("/\\");
@@ -245,21 +160,24 @@ int main(int argc, char *argv[])
 
 		if (os_mkdirs(directory.c_str()) == MKDIR_ERROR) {
 			fprintf(stderr, "Cannot create cache directory: %s\n", directory.c_str());
+#ifdef _WIN32
+			freeArgv();
+#endif
 			return EXIT_FAILURE;
 		}
 	}
 
-	if (!retrieveVst3List()) {
+	if (!retrieveVst3List(forceRescan)) {
 		fprintf(stderr, "Scan failed\n");
 		delete list;
+#ifdef _WIN32
+		freeArgv();
+#endif
 		return EXIT_FAILURE;
 	}
 
 #ifdef _WIN32
-	for (int i = 0; i < argc; i++) {
-		free(argv[i]);
-	}
-	free(argv);
+	freeArgv();
 #endif
 	fprintf(stdout, "VST3_SCAN_DONE\n");
 	std::fflush(stdout);

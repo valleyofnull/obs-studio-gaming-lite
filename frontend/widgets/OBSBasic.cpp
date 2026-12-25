@@ -20,6 +20,8 @@
 #include "OBSBasic.hpp"
 #include "ui-config.h"
 
+#include <components/VolumeMeter.hpp>
+
 #include "ColorSelect.hpp"
 #include "OBSBasicControls.hpp"
 #include "OBSBasicStats.hpp"
@@ -1664,6 +1666,10 @@ void OBSBasic::changeEvent(QEvent *event)
 		QWindowStateChangeEvent *stateEvent = (QWindowStateChangeEvent *)event;
 
 		if (isMinimized()) {
+			VolumeMeter::setGlobalPaused(true);
+			if (cpuUsageTimer)
+				cpuUsageTimer->stop();
+
 			if (trayIcon && trayIcon->isVisible() && sysTrayMinimizeToTray()) {
 				ToggleShowHide();
 				return;
@@ -1673,6 +1679,10 @@ void OBSBasic::changeEvent(QEvent *event)
 				EnablePreviewDisplay(false);
 			}
 		} else if (stateEvent->oldState() & Qt::WindowMinimized && isVisible()) {
+			VolumeMeter::setGlobalPaused(false);
+			if (cpuUsageTimer)
+				cpuUsageTimer->start(3000);
+
 			if (previewEnabled) {
 				EnablePreviewDisplay(true);
 			}
