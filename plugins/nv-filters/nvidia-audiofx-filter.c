@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include <inttypes.h>
+#include <math.h>
+#include <string.h>
 #include <obs-module.h>
 #include <util/deque.h>
 #include <util/threading.h>
@@ -45,6 +47,10 @@
 /* The SDK does not explicitly set this as a constant though it relies on it.*/
 #define NVAFX_FRAME_SIZE 480
 
+/* Mute / digital-silence GPU bypass: 25 consecutive 10ms frames = 250ms hold */
+#define NVAFX_SILENCE_THRESHOLD 4e-6f
+#define NVAFX_SILENCE_HOLD_FRAMES 25
+
 #ifdef _MSC_VER
 #define ssize_t intptr_t
 #endif
@@ -65,18 +71,19 @@ struct nvidia_audio_data {
 	/* This bool is quite important but it is easy to get lost. So let's
 	 * explain how it's used. One big issue is that the NVIDIA FX takes
 	 * ages to load an FX; so its initialization is deferred to a separate
-	 * thread.
+	 * thread on the first audio packet (when filter is enabled & speaker
+	 * layout is known).
 	 * First stage (creation):
 	 * - use_nvafx is set to true at creation of the filter, IF the SDK dir
 	 * path is set.
 	 * - if initialization fails, the bool is set to false & the filter is
-	 * destroyed.
+	 * disabled.
 	 * Later stages (running or updating of the FX):
 	 * - they are executed ONLY if initialization was successful;
 	 * - if at any step, there's an FX failure, the bool is updated to false
-	 * & the filter is destroyed.
+	 * & the filter is disabled.
 	 */
-	bool use_nvafx;
+	volatile bool use_nvafx;
 
 	/* this tracks if the SDK is found */
 	bool nvidia_sdk_dir_found;
@@ -84,14 +91,16 @@ struct nvidia_audio_data {
 	bool has_mono_src;
 	volatile bool reinit_done;
 
-	/* NVAFX handle, one per audio channel */
+	/* NVAFX handle, allocated lazily (1 for mono mic, else channels) */
 	NvAFX_Handle handle[MAX_PREPROC_CHANNELS];
+	volatile long num_fx_handles;
+	size_t target_fx_handles;
 
 	uint32_t sample_rate;
 	float intensity_ratio;
 	unsigned int num_samples_per_frame, num_channels;
 	char *model;
-	bool nvafx_initialized;
+	volatile bool nvafx_initialized;
 	const char *fx;
 	char *sdk_path;
 
@@ -99,12 +108,17 @@ struct nvidia_audio_data {
 	audio_resampler_t *nvafx_resampler;
 	audio_resampler_t *nvafx_resampler_back;
 
-	/* We load the DLL in a separate thread because its loading is very 
-	 * long and unnecessarily blocks OBS initial loading.
-	 * This bool is true once the thread which side loads the FX DLL is started */
-	bool nvafx_loading;
+	/* We load the DLL & TRT model in a separate thread because loading is very
+	 * slow and must not block OBS startup or the audio thread. */
+	volatile bool nvafx_loading;
+	volatile bool shutting_down;
+	bool nvafx_thread_started;
 	pthread_t nvafx_thread;
 	pthread_mutex_t nvafx_mutex;
+
+	/* Mute / digital-silence GPU bypass state (audio thread only) */
+	uint32_t silent_frames;
+	bool gpu_bypassed;
 
 	/* PCM buffers */
 	float *copy_buffers[MAX_PREPROC_CHANNELS];
@@ -132,21 +146,32 @@ static void nvidia_audio_destroy(void *data)
 	if (!ng)
 		return;
 
-	if (ng->nvidia_sdk_dir_found)
+	/* Signal shutdown and join background worker BEFORE acquiring nvafx_mutex
+	 * to prevent deadlock if initialization is still in progress. */
+	os_atomic_set_bool(&ng->shutting_down, true);
+
+	if (ng->nvidia_sdk_dir_found) {
+		if (ng->nvafx_thread_started) {
+			pthread_join(ng->nvafx_thread, NULL);
+			ng->nvafx_thread_started = false;
+		}
 		pthread_mutex_lock(&ng->nvafx_mutex);
+	}
 
-	if (ng->sdk_version >= MIN_AFX_LOGGER_VERSION)
-		NvAFX_UninitializeLogger();
-
-	for (size_t i = 0; i < ng->channels; i++) {
-		if (ng->handle[0]) {
+	for (size_t i = 0; i < MAX_PREPROC_CHANNELS; i++) {
+		if (ng->handle[i]) {
 			if (NvAFX_DestroyEffect) {
 				NvAFX_Status err = NvAFX_DestroyEffect(ng->handle[i]);
 				if (err != NVAFX_STATUS_SUCCESS) {
-					do_log(LOG_ERROR, "NvAFX_Release() failed");
+					do_log(LOG_ERROR, "NvAFX_DestroyEffect() failed (ch %zu, err %i)", i, err);
 				}
 			}
+			ng->handle[i] = NULL;
 		}
+	}
+	os_atomic_set_long(&ng->num_fx_handles, 0);
+
+	for (size_t i = 0; i < ng->channels; i++) {
 		deque_free(&ng->input_buffers[i]);
 		deque_free(&ng->output_buffers[i]);
 	}
@@ -161,7 +186,6 @@ static void nvidia_audio_destroy(void *data)
 	bfree(ng->sdk_path);
 	bfree((void *)ng->fx);
 	if (ng->nvidia_sdk_dir_found) {
-		pthread_join(ng->nvafx_thread, NULL);
 		pthread_mutex_unlock(&ng->nvafx_mutex);
 		pthread_mutex_destroy(&ng->nvafx_mutex);
 	}
@@ -172,14 +196,35 @@ static void nvidia_audio_destroy(void *data)
 	bfree(ng);
 }
 
-bool nvidia_afx_initializer_mutex_initialized;
+bool nvidia_afx_initializer_mutex_initialized = false;
 pthread_mutex_t nvidia_afx_initializer_mutex;
-bool nvidia_afx_loaded = false;
+volatile bool nvidia_afx_loaded = false;
+static bool nvidia_afx_available = false;
+static bool nvidia_afx_load_attempted = false;
+static bool nvidia_afx_logger_initialized = false;
+
+static void nvafx_logger_callback(void *data, const char *msg)
+{
+	UNUSED_PARAMETER(data);
+	blog(LOG_ERROR, "[NVIDIA Audio Effects: Error - '%s'] ", msg);
+}
+
+static bool nvafx_file_exists(const char *sdk_path, const char *filename)
+{
+	char path[MAX_PATH];
+	if (_snprintf_s(path, _countof(path), _TRUNCATE, "%s\\%s", sdk_path, filename) < 0)
+		return false;
+	DWORD attr = GetFileAttributesA(path);
+	return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4706)
 #endif
 
+/* Lightweight startup probe: verifies DLLs exist & version without loading
+ * CUDA or initializing a 150-300 MB CUDA primary context at OBS startup. */
 bool load_nvidia_afx(void)
 {
 	unsigned int version = get_lib_version();
@@ -197,20 +242,65 @@ bool load_nvidia_afx(void)
 			     (MIN_VFX_SDK_VERSION >> 16) & 0x00ff, (MIN_VFX_SDK_VERSION >> 8) & 0x0000ff);
 		}
 	}
-	if (!load_lib(version)) {
+
+	char sdk_path[MAX_PATH];
+	if (!nvafx_get_sdk_path(sdk_path, _countof(sdk_path)) || !nvafx_file_exists(sdk_path, "NVAudioEffects.dll")) {
 		blog(LOG_INFO,
 		     "[NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.");
-		release_afx_lib();
 		return false;
 	}
 
-	nvidia_afx_initializer_mutex_initialized = pthread_mutex_init(&nvidia_afx_initializer_mutex, NULL) == 0;
+	if (version >= MIN_ARM_AFX_SDK_VERSION) {
+		if (!nvafx_file_exists(sdk_path, "nvafxdenoiser.dll") ||
+		    !nvafx_file_exists(sdk_path, "nvafxdereverb.dll") ||
+		    !nvafx_file_exists(sdk_path, "nvafxdereverbdenoiser.dll")) {
+			blog(LOG_INFO,
+			     "[NVIDIA Audio Effects:] NVIDIA denoiser disabled, required SDK component DLLs not found.");
+			return false;
+		}
+	}
 
-#define LOAD_SYM_FROM_LIB(sym, lib, dll)                                                                       \
-	if (!(sym = (sym##_t)GetProcAddress(lib, #sym))) {                                                     \
-		DWORD err = GetLastError();                                                                    \
-		printf("[NVIDIA Audio Effects:]: Couldn't load " #sym " from " dll ": %lu (0x%lx)", err, err); \
-		goto unload_everything;                                                                        \
+	nvidia_afx_initializer_mutex_initialized = pthread_mutex_init(&nvidia_afx_initializer_mutex, NULL) == 0;
+	if (!nvidia_afx_initializer_mutex_initialized) {
+		blog(LOG_ERROR, "[NVIDIA Audio Effects:] Failed to initialize loader mutex.");
+		return false;
+	}
+
+	nvidia_afx_available = true;
+	blog(LOG_INFO, "[NVIDIA Audio Effects:] redistributable found (deferred CUDA initialization)");
+	return true;
+}
+
+/* Thread-safe lazy loader: loads SDK DLLs, resolves symbols, probes GPU support,
+ * and initializes the global logger once on first active filter initialization. */
+static bool ensure_nvidia_afx_loaded(void)
+{
+	if (os_atomic_load_bool(&nvidia_afx_loaded))
+		return true;
+	if (!nvidia_afx_available || !nvidia_afx_initializer_mutex_initialized)
+		return false;
+
+	pthread_mutex_lock(&nvidia_afx_initializer_mutex);
+	if (nvidia_afx_load_attempted) {
+		const bool loaded = os_atomic_load_bool(&nvidia_afx_loaded);
+		pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
+		return loaded;
+	}
+	nvidia_afx_load_attempted = true;
+
+	unsigned int version = get_lib_version();
+	if (!load_lib(version)) {
+		blog(LOG_INFO,
+		     "[NVIDIA Audio Effects:] NVIDIA denoiser disabled, redistributable not found or could not be loaded.");
+		goto unload_everything;
+	}
+
+#define LOAD_SYM_FROM_LIB(sym, lib, dll)                                                                           \
+	if (!(sym = (sym##_t)GetProcAddress(lib, #sym))) {                                                         \
+		DWORD err = GetLastError();                                                                        \
+		blog(LOG_ERROR, "[NVIDIA Audio Effects:]: Couldn't load " #sym " from " dll ": %lu (0x%lx)", err,  \
+		     err);                                                                                         \
+		goto unload_everything;                                                                            \
 	}
 
 #define LOAD_SYM(sym) LOAD_SYM_FROM_LIB(sym, nv_audiofx, "NVAudioEffects.dll")
@@ -229,6 +319,7 @@ bool load_nvidia_afx(void)
 	LOAD_SYM(NvAFX_InitializeLogger);
 	LOAD_SYM(NvAFX_UninitializeLogger);
 #undef LOAD_SYM
+#undef LOAD_SYM_FROM_LIB
 
 	NvAFX_Status err;
 	NvAFX_Handle h = NULL;
@@ -249,13 +340,26 @@ bool load_nvidia_afx(void)
 		goto unload_everything;
 	}
 
-	nvidia_afx_loaded = true;
+	/* Initialize global SDK logger once per module lifetime */
+	if (version >= MIN_AFX_LOGGER_VERSION && NvAFX_InitializeLogger) {
+		NvAFX_Status log_err = NvAFX_InitializeLogger(NVAFX_LOG_LEVEL_ERROR, LOG_TARGET_CALLBACK, NULL,
+							      &nvafx_logger_callback, NULL);
+		if (log_err == NVAFX_STATUS_SUCCESS) {
+			nvidia_afx_logger_initialized = true;
+		} else {
+			blog(LOG_WARNING, "[NVIDIA Audio Effects:] NvAFX logger failed to initialize (error %i).",
+			     log_err);
+		}
+	}
+
+	os_atomic_set_bool(&nvidia_afx_loaded, true);
 	blog(LOG_INFO, "[NVIDIA Audio Effects:] enabled");
+	pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
 	return true;
 
 unload_everything:
 	release_afx_lib();
-
+	pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
 	return false;
 }
 #ifdef _MSC_VER
@@ -264,6 +368,15 @@ unload_everything:
 
 void unload_nvidia_afx(void)
 {
+	if (nvidia_afx_logger_initialized && NvAFX_UninitializeLogger) {
+		NvAFX_UninitializeLogger();
+		nvidia_afx_logger_initialized = false;
+	}
+
+	os_atomic_set_bool(&nvidia_afx_loaded, false);
+	nvidia_afx_load_attempted = false;
+	nvidia_afx_available = false;
+
 	release_afx_lib();
 
 	if (nvidia_afx_initializer_mutex_initialized) {
@@ -277,61 +390,80 @@ static bool nvidia_audio_initialize_internal(void *data)
 	struct nvidia_audio_data *ng = data;
 	NvAFX_Status err;
 
-	if (!ng->handle[0]) {
-		ng->sample_rate = NVAFX_SAMPLE_RATE;
-		for (size_t i = 0; i < ng->channels; i++) {
-			// Create FX
-			err = NvAFX_CreateEffect(ng->fx, &ng->handle[i]);
-			if (err != NVAFX_STATUS_SUCCESS) {
-				do_log(LOG_ERROR, "%s FX creation failed, error %i", ng->fx, err);
-				goto failure;
-			}
-			// Set sample rate of FX
-			err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_INPUT_SAMPLE_RATE, ng->sample_rate);
-			if (err != NVAFX_STATUS_SUCCESS) {
-				do_log(LOG_ERROR, "NvAFX_SetU32(Sample Rate: %u) failed, error %i", ng->sample_rate,
-				       err);
-				goto failure;
-			}
+	size_t target = ng->target_fx_handles;
+	if (target == 0 || target > ng->channels)
+		target = ng->channels;
+	if (target > MAX_PREPROC_CHANNELS)
+		target = MAX_PREPROC_CHANNELS;
 
-			// Set intensity of FX
-			err = NvAFX_SetFloat(ng->handle[i], NVAFX_PARAM_INTENSITY_RATIO, ng->intensity_ratio);
-			if (err != NVAFX_STATUS_SUCCESS) {
-				do_log(LOG_ERROR, "NvAFX_SetFloat(Intensity Ratio: %f) failed, error %i",
-				       ng->intensity_ratio, err);
-				goto failure;
-			}
+	ng->sample_rate = NVAFX_SAMPLE_RATE;
+	for (size_t i = 0; i < target; i++) {
+		if (ng->handle[i])
+			continue;
 
-			// Set VAD (Voice Audio Data)
-			if (get_lib_version() >= MIN_AFX_LOGGER_VERSION && strcmp(ng->fx, NVAFX_EFFECT_DEREVERB) != 0) {
-				err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_ENABLE_VAD, ng->vad);
+		if (os_atomic_load_bool(&ng->shutting_down))
+			return false;
 
-				if (err != NVAFX_STATUS_SUCCESS) {
-					do_log(LOG_ERROR, "NvAFX_SetU32(VAD: %i) failed, error %i", ng->vad, err);
-					goto failure;
-				}
-			}
-
-			// Set AI models path
-			err = NvAFX_SetString(ng->handle[i], NVAFX_PARAM_MODEL_PATH, ng->model);
-			if (err != NVAFX_STATUS_SUCCESS) {
-				do_log(LOG_ERROR, "NvAFX_SetString() failed, error %i", err);
-				goto failure;
-			}
-
-			// Load FX (this is a very long step, about 2 seconds)
-			err = NvAFX_Load(ng->handle[i]);
-			if (err != NVAFX_STATUS_SUCCESS) {
-				do_log(LOG_ERROR, "NvAFX_Load() failed with error %i", err);
-				goto failure;
-			}
-			os_atomic_set_bool(&ng->reinit_done, true);
+		// Create FX
+		err = NvAFX_CreateEffect(ng->fx, &ng->handle[i]);
+		if (err != NVAFX_STATUS_SUCCESS) {
+			do_log(LOG_ERROR, "%s FX creation failed (ch %zu), error %i", ng->fx, i, err);
+			goto failure;
 		}
+		// Set sample rate of FX
+		err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_INPUT_SAMPLE_RATE, ng->sample_rate);
+		if (err != NVAFX_STATUS_SUCCESS) {
+			do_log(LOG_ERROR, "NvAFX_SetU32(Sample Rate: %u) failed, error %i", ng->sample_rate, err);
+			goto failure;
+		}
+
+		// Set intensity of FX
+		err = NvAFX_SetFloat(ng->handle[i], NVAFX_PARAM_INTENSITY_RATIO, ng->intensity_ratio);
+		if (err != NVAFX_STATUS_SUCCESS) {
+			do_log(LOG_ERROR, "NvAFX_SetFloat(Intensity Ratio: %f) failed, error %i", ng->intensity_ratio,
+			       err);
+			goto failure;
+		}
+
+		// Set VAD (Voice Audio Data)
+		if (ng->sdk_version >= MIN_AFX_LOGGER_VERSION && strcmp(ng->fx, NVAFX_EFFECT_DEREVERB) != 0) {
+			err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_ENABLE_VAD, ng->vad);
+			if (err != NVAFX_STATUS_SUCCESS) {
+				do_log(LOG_ERROR, "NvAFX_SetU32(VAD: %i) failed, error %i", ng->vad, err);
+				goto failure;
+			}
+		}
+
+		// Set AI models path
+		err = NvAFX_SetString(ng->handle[i], NVAFX_PARAM_MODEL_PATH, ng->model);
+		if (err != NVAFX_STATUS_SUCCESS) {
+			do_log(LOG_ERROR, "NvAFX_SetString() failed, error %i", err);
+			goto failure;
+		}
+
+		// Load FX (this is a very long step, about 2 seconds per handle)
+		err = NvAFX_Load(ng->handle[i]);
+		if (err != NVAFX_STATUS_SUCCESS) {
+			do_log(LOG_ERROR, "NvAFX_Load() failed with error %i", err);
+			goto failure;
+		}
+
+		os_atomic_set_long(&ng->num_fx_handles, (long)(i + 1));
 	}
+
+	os_atomic_set_bool(&ng->reinit_done, true);
 	return true;
 
 failure:
-	ng->use_nvafx = false;
+	for (size_t i = 0; i < MAX_PREPROC_CHANNELS; i++) {
+		if (ng->handle[i]) {
+			NvAFX_DestroyEffect(ng->handle[i]);
+			ng->handle[i] = NULL;
+		}
+	}
+	os_atomic_set_long(&ng->num_fx_handles, 0);
+	os_atomic_set_bool(&ng->reinit_done, false);
+	os_atomic_set_bool(&ng->use_nvafx, false);
 	return false;
 }
 
@@ -349,15 +481,34 @@ static void *nvidia_audio_initialize(void *data)
 	struct nvidia_audio_data *ng = data;
 	NvAFX_Status err;
 
-	if (!ng->use_nvafx && !nvidia_afx_loaded) {
+	if (!os_atomic_load_bool(&ng->use_nvafx) || os_atomic_load_bool(&ng->shutting_down)) {
+		os_atomic_set_bool(&ng->nvafx_loading, false);
 		return NULL;
 	}
+
+	if (!ensure_nvidia_afx_loaded()) {
+		os_atomic_set_bool(&ng->use_nvafx, false);
+		os_atomic_set_bool(&ng->nvafx_loading, false);
+		if (!os_atomic_load_bool(&ng->shutting_down))
+			nvidia_audio_disable(ng);
+		return NULL;
+	}
+
 	pthread_mutex_lock(&ng->nvafx_mutex);
 	pthread_mutex_lock(&nvidia_afx_initializer_mutex);
+
+	if (os_atomic_load_bool(&ng->shutting_down)) {
+		os_atomic_set_bool(&ng->nvafx_loading, false);
+		pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
+		pthread_mutex_unlock(&ng->nvafx_mutex);
+		return NULL;
+	}
+
 	if (!nvidia_audio_initialize_internal(data)) {
 		goto failure;
 	}
-	if (ng->use_nvafx) {
+
+	if (os_atomic_load_bool(&ng->use_nvafx) && ng->handle[0]) {
 		err = NvAFX_GetU32(ng->handle[0], NVAFX_PARAM_NUM_INPUT_CHANNELS, &ng->num_channels);
 		if (err != NVAFX_STATUS_SUCCESS) {
 			do_log(LOG_ERROR, "NvAFX_GetU32() failed to get the number of channels, error %i", err);
@@ -368,10 +519,10 @@ static void *nvidia_audio_initialize(void *data)
 			goto failure;
 		}
 		bool updated_string = ng->sdk_version >= MIN_ARM_AFX_SDK_VERSION;
-		NvAFX_Status err = NvAFX_GetU32(ng->handle[0],
-						updated_string ? NVAFX_PARAM_NUM_SAMPLES_PER_INPUT_FRAME
-							       : NVAFX_PARAM_NUM_INPUT_SAMPLES_PER_FRAME,
-						&ng->num_samples_per_frame);
+		err = NvAFX_GetU32(ng->handle[0],
+				   updated_string ? NVAFX_PARAM_NUM_SAMPLES_PER_INPUT_FRAME
+						  : NVAFX_PARAM_NUM_INPUT_SAMPLES_PER_FRAME,
+				   &ng->num_samples_per_frame);
 		if (err != NVAFX_STATUS_SUCCESS) {
 			do_log(LOG_ERROR, "NvAFX_GetU32() failed to get the number of samples per frame, error %i",
 			       err);
@@ -383,17 +534,20 @@ static void *nvidia_audio_initialize(void *data)
 			goto failure;
 		}
 	}
-	ng->nvafx_initialized = true;
-	ng->nvafx_loading = false;
+
+	os_atomic_set_bool(&ng->nvafx_initialized, true);
+	os_atomic_set_bool(&ng->nvafx_loading, false);
 	pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
 	pthread_mutex_unlock(&ng->nvafx_mutex);
 	return NULL;
 
 failure:
-	ng->use_nvafx = false;
+	os_atomic_set_bool(&ng->use_nvafx, false);
+	os_atomic_set_bool(&ng->nvafx_loading, false);
 	pthread_mutex_unlock(&nvidia_afx_initializer_mutex);
 	pthread_mutex_unlock(&ng->nvafx_mutex);
-	nvidia_audio_disable(ng);
+	if (!os_atomic_load_bool(&ng->shutting_down))
+		nvidia_audio_disable(ng);
 	return NULL;
 }
 
@@ -438,6 +592,7 @@ static void set_nv_model(void *data, const char *method)
 
 	strcpy(buffer, ng->sdk_path);
 	strcat(buffer, file);
+	bfree(ng->model);
 	ng->model = buffer;
 }
 
@@ -445,7 +600,7 @@ static void nvidia_audio_update(void *data, obs_data_t *s)
 {
 	struct nvidia_audio_data *ng = data;
 
-	if (!ng->use_nvafx)
+	if (!os_atomic_load_bool(&ng->use_nvafx))
 		return;
 
 	const char *method = obs_data_get_string(s, S_METHOD);
@@ -453,83 +608,90 @@ static void nvidia_audio_update(void *data, obs_data_t *s)
 
 	float intensity = (float)obs_data_get_double(s, S_NVAFX_INTENSITY);
 	bool vad = obs_data_get_bool(s, S_NVAFX_VAD);
+	bool disable_needed = false;
+
+	pthread_mutex_lock(&ng->nvafx_mutex);
 
 	/*-------------------------------------------------------------------*/
-	/* STAGE 1 : the following is run only when the filter is created. */
-
-	/* If the DLL hasn't been loaded & isn't loading, start the side loading. */
-	if (!ng->nvafx_initialized && !ng->nvafx_loading) {
+	/* STAGE 1: Lazy init is deferred until first audio packet arrives so
+	 * we know the filter is enabled and the parent's speaker layout.
+	 * Just cache the latest settings here. */
+	if (!os_atomic_load_bool(&ng->nvafx_initialized)) {
 		ng->intensity_ratio = intensity;
 		ng->vad = vad;
-		ng->nvafx_loading = true;
-		pthread_create(&ng->nvafx_thread, NULL, nvidia_audio_initialize, ng);
+		if (!ng->fx || strcmp(ng->fx, method) != 0) {
+			bfree((void *)ng->fx);
+			ng->fx = bstrdup(method);
+			set_nv_model(ng, method);
+		}
+		pthread_mutex_unlock(&ng->nvafx_mutex);
+		return;
 	}
 
 	/*-------------------------------------------------------------------*/
-	/* STAGE 2 : this is executed only after the FX has been initialized */
-	if (ng->nvafx_initialized) {
-		/* updating the intensity of the FX */
-		if (intensity != ng->intensity_ratio && (strcmp(ng->fx, method) == 0)) {
-			NvAFX_Status err;
-			ng->intensity_ratio = intensity;
-			pthread_mutex_lock(&ng->nvafx_mutex);
-			for (size_t i = 0; i < ng->channels; i++) {
-				err = NvAFX_SetFloat(ng->handle[i], NVAFX_PARAM_INTENSITY_RATIO, ng->intensity_ratio);
-				if (err != NVAFX_STATUS_SUCCESS) {
-					do_log(LOG_ERROR, "NvAFX_SetFloat(Intensity Ratio: %f) failed, error %i",
-					       ng->intensity_ratio, err);
-					nvidia_audio_disable(ng);
-				}
-			}
-			pthread_mutex_unlock(&ng->nvafx_mutex);
-		}
-		/* updating for VAD toggled on or off */
-		if (ng->sdk_version >= MIN_AFX_LOGGER_VERSION && strcmp(ng->fx, NVAFX_EFFECT_DEREVERB) != 0) {
-			if (vad != ng->vad && (strcmp(ng->fx, method) == 0)) {
-				NvAFX_Status err;
-				ng->vad = vad;
-				pthread_mutex_lock(&ng->nvafx_mutex);
-				for (size_t i = 0; i < ng->channels; i++) {
-					err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_ENABLE_VAD, ng->vad);
-					if (err != NVAFX_STATUS_SUCCESS) {
-						do_log(LOG_ERROR, "NvAFX_SetU32(VAD: %i) failed, error %i", ng->vad,
-						       err);
-						nvidia_audio_disable(ng);
-					}
-				}
-				pthread_mutex_unlock(&ng->nvafx_mutex);
-			}
-		}
-		/* swapping to a new FX requires a reinitialization */
-		if ((strcmp(ng->fx, method) != 0)) {
-			pthread_mutex_lock(&ng->nvafx_mutex);
-			bfree((void *)ng->fx);
-			ng->fx = bstrdup(method);
-			ng->intensity_ratio = intensity;
-			ng->vad = vad;
-			set_nv_model(ng, method);
-			os_atomic_set_bool(&ng->reinit_done, false);
-			for (int i = 0; i < (int)ng->channels; i++) {
-				/* Destroy previous FX */
-				if (NvAFX_DestroyEffect(ng->handle[i]) != NVAFX_STATUS_SUCCESS) {
-					do_log(LOG_ERROR, "FX failed to be destroyed.");
-					nvidia_audio_disable(ng);
-				} else {
-					ng->handle[i] = NULL;
-				}
-			}
-			if (!nvidia_audio_initialize_internal(data))
-				nvidia_audio_disable(ng);
+	/* STAGE 2: Executed only after the FX has been initialized */
+	const size_t active_handles = (size_t)os_atomic_load_long(&ng->num_fx_handles);
 
-			pthread_mutex_unlock(&ng->nvafx_mutex);
+	/* updating the intensity of the FX */
+	if (intensity != ng->intensity_ratio && (strcmp(ng->fx, method) == 0)) {
+		NvAFX_Status err;
+		ng->intensity_ratio = intensity;
+		for (size_t i = 0; i < active_handles; i++) {
+			if (!ng->handle[i])
+				continue;
+			err = NvAFX_SetFloat(ng->handle[i], NVAFX_PARAM_INTENSITY_RATIO, ng->intensity_ratio);
+			if (err != NVAFX_STATUS_SUCCESS) {
+				do_log(LOG_ERROR, "NvAFX_SetFloat(Intensity Ratio: %f) failed, error %i",
+				       ng->intensity_ratio, err);
+				disable_needed = true;
+			}
 		}
 	}
-}
 
-static void nvafx_logger_callback(void *data, const char *msg)
-{
-	UNUSED_PARAMETER(data);
-	blog(LOG_ERROR, "[NVIDIA Audio Effects: Error - '%s'] ", msg);
+	/* updating for VAD toggled on or off */
+	if (ng->sdk_version >= MIN_AFX_LOGGER_VERSION && strcmp(ng->fx, NVAFX_EFFECT_DEREVERB) != 0) {
+		if (vad != ng->vad && (strcmp(ng->fx, method) == 0)) {
+			NvAFX_Status err;
+			ng->vad = vad;
+			for (size_t i = 0; i < active_handles; i++) {
+				if (!ng->handle[i])
+					continue;
+				err = NvAFX_SetU32(ng->handle[i], NVAFX_PARAM_ENABLE_VAD, ng->vad);
+				if (err != NVAFX_STATUS_SUCCESS) {
+					do_log(LOG_ERROR, "NvAFX_SetU32(VAD: %i) failed, error %i", ng->vad, err);
+					disable_needed = true;
+				}
+			}
+		}
+	}
+
+	/* swapping to a new FX requires a reinitialization */
+	if (strcmp(ng->fx, method) != 0) {
+		bfree((void *)ng->fx);
+		ng->fx = bstrdup(method);
+		ng->intensity_ratio = intensity;
+		ng->vad = vad;
+		set_nv_model(ng, method);
+		os_atomic_set_bool(&ng->reinit_done, false);
+		for (size_t i = 0; i < MAX_PREPROC_CHANNELS; i++) {
+			if (!ng->handle[i])
+				continue;
+			/* Destroy previous FX */
+			if (NvAFX_DestroyEffect(ng->handle[i]) != NVAFX_STATUS_SUCCESS) {
+				do_log(LOG_ERROR, "FX failed to be destroyed (ch %zu).", i);
+				disable_needed = true;
+			}
+			ng->handle[i] = NULL;
+		}
+		os_atomic_set_long(&ng->num_fx_handles, 0);
+		if (!nvidia_audio_initialize_internal(data))
+			disable_needed = true;
+	}
+
+	pthread_mutex_unlock(&ng->nvafx_mutex);
+
+	if (disable_needed && !os_atomic_load_bool(&ng->shutting_down))
+		nvidia_audio_disable(ng);
 }
 
 static void *nvidia_audio_create(obs_data_t *settings, obs_source_t *filter)
@@ -551,8 +713,10 @@ static void *nvidia_audio_create(obs_data_t *settings, obs_source_t *filter)
 		ng->sdk_path = bmalloc(size);
 		strcpy(ng->sdk_path, sdk_path);
 		ng->nvidia_sdk_dir_found = true;
-		ng->nvafx_initialized = false;
-		ng->nvafx_loading = false;
+		os_atomic_set_bool(&ng->nvafx_initialized, false);
+		os_atomic_set_bool(&ng->nvafx_loading, false);
+		os_atomic_set_bool(&ng->shutting_down, false);
+		ng->nvafx_thread_started = false;
 		ng->fx = NULL;
 		ng->sdk_version = get_lib_version();
 		pthread_mutex_init(&ng->nvafx_mutex, NULL);
@@ -562,7 +726,7 @@ static void *nvidia_audio_create(obs_data_t *settings, obs_source_t *filter)
 		const char *method = obs_data_get_string(settings, S_METHOD);
 		set_nv_model(ng, method);
 		ng->fx = bstrdup(method);
-		ng->use_nvafx = true;
+		os_atomic_set_bool(&ng->use_nvafx, true);
 	}
 
 	/* Process 10 millisecond segments to keep latency low. */
@@ -610,20 +774,43 @@ static void *nvidia_audio_create(obs_data_t *settings, obs_source_t *filter)
 
 	nvidia_audio_update(ng, settings);
 
-	/* Setup NVIDIA logger */
-	if (ng->sdk_version >= MIN_AFX_LOGGER_VERSION) {
-		NvAFX_Status err = NvAFX_InitializeLogger(NVAFX_LOG_LEVEL_ERROR, LOG_TARGET_CALLBACK, NULL,
-							  &nvafx_logger_callback, ng);
-		if (err != NVAFX_STATUS_SUCCESS) {
-			warn("NvAFX logger failed to initialize.");
-		}
-	}
-
 	return ng;
 }
 
-static inline void process_fx(struct nvidia_audio_data *ng)
+static inline void process_fx(struct nvidia_audio_data *ng, bool parent_muted)
 {
+	/* 250ms mute / digital-silence GPU bypass to eliminate 100 Hz CUDA preemptions */
+	bool is_silent = parent_muted;
+	if (!is_silent) {
+		const size_t check_channels = ng->has_mono_src ? 1 : ng->channels;
+		is_silent = true;
+		for (size_t i = 0; i < check_channels && is_silent; i++) {
+			const float *buf = ng->copy_buffers[i];
+			for (size_t j = 0; j < ng->frames; j++) {
+				if (fabsf(buf[j]) > NVAFX_SILENCE_THRESHOLD) {
+					is_silent = false;
+					break;
+				}
+			}
+		}
+	}
+
+	if (is_silent) {
+		if (ng->silent_frames < NVAFX_SILENCE_HOLD_FRAMES)
+			ng->silent_frames++;
+	} else {
+		ng->silent_frames = 0;
+	}
+
+	if (ng->silent_frames >= NVAFX_SILENCE_HOLD_FRAMES) {
+		ng->gpu_bypassed = true;
+		if (parent_muted) {
+			for (size_t i = 0; i < ng->channels; i++)
+				memset(ng->copy_buffers[i], 0, ng->frames * sizeof(float));
+		}
+		return;
+	}
+
 	/* Resample if necessary */
 	if (ng->nvafx_resampler) {
 		float *output[MAX_PREPROC_CHANNELS];
@@ -633,29 +820,45 @@ static inline void process_fx(struct nvidia_audio_data *ng)
 					 (const uint8_t **)ng->copy_buffers, (uint32_t)ng->frames);
 
 		for (size_t i = 0; i < ng->channels; i++) {
-			for (ssize_t j = 0, k = (ssize_t)out_frames - NVAFX_FRAME_SIZE; j < NVAFX_FRAME_SIZE;
-			     ++j, ++k) {
-				if (k >= 0) {
-					ng->nvafx_segment_buffers[i][j] = output[i][k];
-				} else {
-					ng->nvafx_segment_buffers[i][j] = 0;
-				}
+			if (out_frames >= NVAFX_FRAME_SIZE) {
+				memcpy(ng->nvafx_segment_buffers[i], output[i] + (out_frames - NVAFX_FRAME_SIZE),
+				       NVAFX_FRAME_SIZE * sizeof(float));
+			} else {
+				const size_t pad = NVAFX_FRAME_SIZE - out_frames;
+				memset(ng->nvafx_segment_buffers[i], 0, pad * sizeof(float));
+				if (out_frames > 0)
+					memcpy(ng->nvafx_segment_buffers[i] + pad, output[i],
+					       out_frames * sizeof(float));
 			}
 		}
 	} else {
-		for (size_t i = 0; i < ng->channels; i++) {
-			for (size_t j = 0; j < NVAFX_FRAME_SIZE; ++j) {
-				ng->nvafx_segment_buffers[i][j] = ng->copy_buffers[i][j];
-			}
+		const size_t copy_channels = ng->has_mono_src ? 1 : ng->channels;
+		for (size_t i = 0; i < copy_channels; i++) {
+			memcpy(ng->nvafx_segment_buffers[i], ng->copy_buffers[i], NVAFX_FRAME_SIZE * sizeof(float));
 		}
 	}
 
-	/* Execute */
-	size_t runs = ng->has_mono_src ? 1 : ng->channels;
-	if (ng->reinit_done) {
-		pthread_mutex_lock(&ng->nvafx_mutex);
+	/* Execute with non-blocking trylock so the audio thread never stalls during FX reload */
+	if (os_atomic_load_bool(&ng->reinit_done) && pthread_mutex_trylock(&ng->nvafx_mutex) == 0) {
+		size_t runs = ng->has_mono_src ? 1 : ng->channels;
+		const size_t avail = (size_t)os_atomic_load_long(&ng->num_fx_handles);
+		if (runs > avail)
+			runs = avail;
+
+		if (ng->gpu_bypassed) {
+			if (NvAFX_Reset) {
+				for (size_t i = 0; i < runs; i++) {
+					if (ng->handle[i])
+						NvAFX_Reset(ng->handle[i]);
+				}
+			}
+			ng->gpu_bypassed = false;
+		}
+
 		for (size_t i = 0; i < runs; i++) {
-			NvAFX_Status err = NvAFX_Run(ng->handle[i], &ng->nvafx_segment_buffers[i],
+			if (!ng->handle[i])
+				continue;
+			NvAFX_Status err = NvAFX_Run(ng->handle[i], (const float **)&ng->nvafx_segment_buffers[i],
 						     &ng->nvafx_segment_buffers[i], ng->num_samples_per_frame,
 						     ng->num_channels);
 			if (err != NVAFX_STATUS_SUCCESS) {
@@ -672,11 +875,14 @@ static inline void process_fx(struct nvidia_audio_data *ng)
 		}
 		pthread_mutex_unlock(&ng->nvafx_mutex);
 	}
-	if (ng->has_mono_src) {
-		memcpy(ng->nvafx_segment_buffers[1], ng->nvafx_segment_buffers[0], NVAFX_FRAME_SIZE * sizeof(float));
-	}
+
 	/* Revert signal level adjustment, resample back if necessary */
 	if (ng->nvafx_resampler) {
+		if (ng->has_mono_src) {
+			memcpy(ng->nvafx_segment_buffers[1], ng->nvafx_segment_buffers[0],
+			       NVAFX_FRAME_SIZE * sizeof(float));
+		}
+
 		float *output[MAX_PREPROC_CHANNELS];
 		uint32_t out_frames;
 		uint64_t ts_offset;
@@ -684,31 +890,35 @@ static inline void process_fx(struct nvidia_audio_data *ng)
 					 (const uint8_t **)ng->nvafx_segment_buffers, NVAFX_FRAME_SIZE);
 
 		for (size_t i = 0; i < ng->channels; i++) {
-			for (ssize_t j = 0, k = (ssize_t)out_frames - ng->frames; j < (ssize_t)ng->frames; ++j, ++k) {
-				if (k >= 0) {
-					ng->copy_buffers[i][j] = output[i][k];
-				} else {
-					ng->copy_buffers[i][j] = 0;
-				}
+			if (out_frames >= ng->frames) {
+				memcpy(ng->copy_buffers[i], output[i] + (out_frames - ng->frames),
+				       ng->frames * sizeof(float));
+			} else {
+				const size_t pad = ng->frames - out_frames;
+				memset(ng->copy_buffers[i], 0, pad * sizeof(float));
+				if (out_frames > 0)
+					memcpy(ng->copy_buffers[i] + pad, output[i], out_frames * sizeof(float));
 			}
 		}
+	} else if (ng->has_mono_src) {
+		memcpy(ng->copy_buffers[0], ng->nvafx_segment_buffers[0], NVAFX_FRAME_SIZE * sizeof(float));
+		memcpy(ng->copy_buffers[1], ng->nvafx_segment_buffers[0], NVAFX_FRAME_SIZE * sizeof(float));
 	} else {
 		for (size_t i = 0; i < ng->channels; i++) {
-			for (size_t j = 0; j < NVAFX_FRAME_SIZE; ++j) {
-				ng->copy_buffers[i][j] = ng->nvafx_segment_buffers[i][j];
-			}
+			memcpy(ng->copy_buffers[i], ng->nvafx_segment_buffers[i], NVAFX_FRAME_SIZE * sizeof(float));
 		}
 	}
 }
 
-static inline void process(struct nvidia_audio_data *ng)
+static inline void process(struct nvidia_audio_data *ng, bool parent_muted)
 {
 	/* Pop from input deque */
 	for (size_t i = 0; i < ng->channels; i++)
 		deque_pop_front(&ng->input_buffers[i], ng->copy_buffers[i], ng->frames * sizeof(float));
 
-	if (ng->use_nvafx && nvidia_afx_loaded && ng->nvafx_initialized) {
-		process_fx(ng);
+	if (os_atomic_load_bool(&ng->use_nvafx) && os_atomic_load_bool(&nvidia_afx_loaded) &&
+	    os_atomic_load_bool(&ng->nvafx_initialized)) {
+		process_fx(ng, parent_muted);
 	}
 
 	/* Push to output deque */
@@ -745,8 +955,36 @@ static struct obs_audio_data *nvidia_audio_filter_audio(void *data, struct obs_a
 	obs_source_t *parent = obs_filter_get_parent(ng->context);
 	if (!parent)
 		return NULL;
-	enum speaker_layout layout = obs_source_get_speaker_layout(parent);
-	ng->has_mono_src = layout == SPEAKERS_MONO && ng->channels == 2;
+
+	const enum speaker_layout layout = obs_source_get_speaker_layout(parent);
+	const bool parent_muted = obs_source_muted(parent);
+	ng->has_mono_src = (layout == SPEAKERS_MONO && ng->channels == 2);
+
+	/* Lazy mono-aware initialization & dynamic mono->stereo upgrade on first audio packet */
+	const size_t needed_handles = ng->has_mono_src ? 1 : ng->channels;
+	if (os_atomic_load_bool(&ng->use_nvafx) && !os_atomic_load_bool(&ng->shutting_down) &&
+	    !os_atomic_load_bool(&ng->nvafx_loading)) {
+		const bool need_init = !os_atomic_load_bool(&ng->nvafx_initialized) ||
+				       (needed_handles > (size_t)os_atomic_load_long(&ng->num_fx_handles));
+		if (need_init && pthread_mutex_trylock(&ng->nvafx_mutex) == 0) {
+			if (!os_atomic_load_bool(&ng->nvafx_loading) && !os_atomic_load_bool(&ng->shutting_down) &&
+			    (!os_atomic_load_bool(&ng->nvafx_initialized) ||
+			     needed_handles > (size_t)os_atomic_load_long(&ng->num_fx_handles))) {
+				if (ng->nvafx_thread_started) {
+					pthread_join(ng->nvafx_thread, NULL);
+					ng->nvafx_thread_started = false;
+				}
+				ng->target_fx_handles = needed_handles;
+				os_atomic_set_bool(&ng->nvafx_loading, true);
+				if (pthread_create(&ng->nvafx_thread, NULL, nvidia_audio_initialize, ng) == 0) {
+					ng->nvafx_thread_started = true;
+				} else {
+					os_atomic_set_bool(&ng->nvafx_loading, false);
+				}
+			}
+			pthread_mutex_unlock(&ng->nvafx_mutex);
+		}
+	}
 
 	/* -----------------------------------------------
 	 * If timestamp has dramatically changed, consider it a new stream of
@@ -775,7 +1013,7 @@ static struct obs_audio_data *nvidia_audio_filter_audio(void *data, struct obs_a
 	/* -----------------------------------------------
 	 * pop/process each 10ms segments, push back to output deque */
 	while (ng->input_buffers[0].size >= segment_size)
-		process(ng);
+		process(ng, parent_muted);
 
 	/* -----------------------------------------------
 	 * peek front of info deque, check to see if we have enough to

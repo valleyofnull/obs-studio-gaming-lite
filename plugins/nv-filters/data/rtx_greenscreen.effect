@@ -27,10 +27,6 @@ struct FragData {
 	float2 uv  : TEXCOORD0;
 };
 
-struct FragPos {
-	float4 pos : POSITION;
-};
-
 VertInOut VSDefault(VertData v_in)
 {
 	VertInOut v_out;
@@ -39,7 +35,7 @@ VertInOut VSDefault(VertData v_in)
 	return v_out;
 }
 
-FragPos VSConvertUnorm(uint id : VERTEXID)
+VertInOut VSConvertUnorm(uint id : VERTEXID)
 {
 	float idHigh = float(id >> 1);
 	float idLow = float(id & uint(1));
@@ -47,7 +43,8 @@ FragPos VSConvertUnorm(uint id : VERTEXID)
 	float x = idHigh * 4.0 - 1.0;
 	float y = idLow * 4.0 - 1.0;
 
-	FragPos vert_out;
+	VertInOut vert_out;
+	vert_out.uv = float2(idHigh * 2.0, 1.0 - idLow * 2.0);
 	vert_out.pos = float4(x, y, 0.0, 1.0);
 	return vert_out;
 }
@@ -91,16 +88,16 @@ float4 PSMaskMultiplyTonemap(FragData f_in) : TARGET
 	return rgba;
 }
 
-float4 PSConvertUnorm(FragPos f_in) : TARGET
+float4 PSConvertUnorm(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
+	float4 rgba = image.Sample(texSampler, f_in.uv);
 	rgba.rgb = srgb_linear_to_nonlinear(rgba.rgb);
 	return rgba;
 }
 
-float4 PSConvertUnormTonemap(FragPos f_in) : TARGET
+float4 PSConvertUnormTonemap(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
+	float4 rgba = image.Sample(texSampler, f_in.uv);
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
@@ -108,9 +105,9 @@ float4 PSConvertUnormTonemap(FragPos f_in) : TARGET
 	return rgba;
 }
 
-float4 PSConvertUnormMultiplyTonemap(FragPos f_in) : TARGET
+float4 PSConvertUnormMultiplyTonemap(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
+	float4 rgba = image.Sample(texSampler, f_in.uv);
 	rgba.rgb *= multiplier;
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
