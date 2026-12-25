@@ -224,6 +224,7 @@ struct TextSource {
 	string file;
 	time_t file_timestamp = 0;
 	bool update_file = false;
+	bool was_hidden = false;
 	float update_time_elapsed = 0.0f;
 
 	wstring text;
@@ -884,6 +885,7 @@ inline void TextSource::Update(obs_data_t *s)
 	}
 
 	update_time_elapsed = 0.0f;
+	update_file = false;
 
 	/* ----------------------------- */
 
@@ -893,6 +895,30 @@ inline void TextSource::Update(obs_data_t *s)
 inline void TextSource::Tick(float seconds)
 {
 	if (!read_from_file) {
+		return;
+	}
+
+	if (!obs_source_showing(source)) {
+		was_hidden = true;
+		return;
+	}
+
+	if (was_hidden) {
+		was_hidden = false;
+		update_time_elapsed = 0.0f;
+
+		time_t t = get_modified_timestamp(file.c_str());
+		if (file_timestamp != t || update_file) {
+			file_timestamp = t;
+			update_file = false;
+
+			wstring old_text = text;
+			LoadFileText();
+			TransformText();
+			if (old_text != text) {
+				RenderText();
+			}
+		}
 		return;
 	}
 

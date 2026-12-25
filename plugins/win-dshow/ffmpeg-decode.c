@@ -78,10 +78,10 @@ int ffmpeg_decode_init(struct ffmpeg_decode *decode, enum AVCodecID id, bool use
 
 	decode->decoder = avcodec_alloc_context3(decode->codec);
 
-	decode->decoder->thread_count = 0;
-
 	if (use_hw)
 		init_hw_decoder(decode);
+
+	decode->decoder->thread_count = decode->hw ? 1 : 4;
 
 	ret = avcodec_open2(decode->decoder, decode->codec, NULL);
 	if (ret < 0) {
@@ -347,6 +347,7 @@ bool ffmpeg_decode_video(struct ffmpeg_decode *decode, uint8_t *data, size_t siz
 
 	if (got_frame && decode->hw) {
 		ret = av_hwframe_transfer_data(decode->frame, out_frame, 0);
+		av_frame_unref(decode->hw_frame);
 		if (ret < 0) {
 			return false;
 		}

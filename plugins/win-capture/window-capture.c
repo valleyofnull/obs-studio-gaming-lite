@@ -102,6 +102,7 @@ struct window_capture {
 	float resize_timer;
 	float check_window_timer;
 	float cursor_check_time;
+	float iconic_timer;
 
 	HWND window;
 	RECT last_rect;
@@ -406,6 +407,7 @@ static void force_reset(struct window_capture *wc)
 	wc->resize_timer = RESIZE_CHECK_TIME;
 	wc->check_window_timer = WC_CHECK_TIMER;
 	wc->cursor_check_time = CURSOR_CHECK_TIME;
+	wc->iconic_timer = 0.0f;
 
 	wc->previously_failed = false;
 }
@@ -593,6 +595,13 @@ static void wc_hide(void *data)
 		wc->capture_winrt = NULL;
 	}
 
+	if (wc->capture.valid) {
+		obs_enter_graphics();
+		dc_capture_free(&wc->capture);
+		obs_leave_graphics();
+	}
+
+	wc->iconic_timer = 0.0f;
 	memset(&wc->last_rect, 0, sizeof(wc->last_rect));
 
 	if (wc->hooked) {
@@ -662,11 +671,31 @@ static void wc_tick(void *data, float seconds)
 		wc->method_in_use = choose_method(wc->configured_method, wgc_supported, wc->class, wc->window);
 
 		wc->previously_failed = false;
+		wc->iconic_timer = 0.0f;
 		reset_capture = true;
 
 	} else if (IsIconic(wc->window) || !IsWindowVisible(wc->window)) {
+		if (IsIconic(wc->window)) {
+			wc->iconic_timer += seconds;
+			if (wc->iconic_timer > 5.0f) {
+				if (wc->capture_winrt) {
+					wc->exports.winrt_capture_free(wc->capture_winrt);
+					wc->capture_winrt = NULL;
+				}
+				if (wc->capture.valid) {
+					obs_enter_graphics();
+					dc_capture_free(&wc->capture);
+					obs_leave_graphics();
+				}
+				memset(&wc->last_rect, 0, sizeof(wc->last_rect));
+			}
+		} else {
+			wc->iconic_timer = 0.0f;
+		}
 		return; /* If HWND is invisible, WGC module can't be initialized successfully */
 	}
+
+	wc->iconic_timer = 0.0f;
 
 	wc->cursor_check_time += seconds;
 	if (wc->cursor_check_time >= CURSOR_CHECK_TIME) {
@@ -708,6 +737,9 @@ static void wc_tick(void *data, float seconds)
 		}
 
 		GetClientRect(wc->window, &rect);
+
+		if (!wc->capture.valid)
+			reset_capture = true;
 
 		if (!reset_capture) {
 			wc->resize_timer += seconds;

@@ -29,6 +29,7 @@ struct lut_filter_data {
 	obs_source_t *context;
 	gs_effect_t *effect;
 	gs_texture_t *target;
+	enum clut_dimension target_dim;
 
 	gs_image_file_ex_t image;
 
@@ -110,9 +111,22 @@ static bool get_cube_entry(FILE *const file, float *const red, float *const gree
 	return data_found;
 }
 
+static void destroy_target_texture(struct lut_filter_data *filter)
+{
+	if (!filter->target)
+		return;
+
+	if (filter->target_dim == CLUT_3D)
+		gs_voltexture_destroy(filter->target);
+	else
+		gs_texture_destroy(filter->target);
+
+	filter->target = NULL;
+}
+
 static void *load_1d_lut(FILE *const file, const uint32_t width, float red, float green, float blue)
 {
-	const uint32_t data_size = 4 * width * width * width * sizeof(struct half);
+	const size_t data_size = 4 * (size_t)width * sizeof(struct half);
 	struct half *values = bmalloc(data_size);
 
 	size_t offset = 0;
@@ -137,7 +151,7 @@ static void *load_1d_lut(FILE *const file, const uint32_t width, float red, floa
 
 static void *load_3d_lut(FILE *const file, const uint32_t width, float red, float green, float blue)
 {
-	const uint32_t data_size = 4 * width * width * width * sizeof(struct half);
+	const size_t data_size = 4 * (size_t)width * width * width * sizeof(struct half);
 	struct half *values = bmalloc(data_size);
 
 	size_t offset = 0;
@@ -244,8 +258,7 @@ static void color_grade_filter_update(void *data, obs_data_t *settings)
 
 	obs_enter_graphics();
 	gs_image_file_ex_free(&filter->image);
-	gs_voltexture_destroy(filter->target);
-	filter->target = NULL;
+	destroy_target_texture(filter);
 	obs_leave_graphics();
 
 	enum clut_dimension clut_dim = CLUT_3D;
@@ -285,6 +298,8 @@ static void color_grade_filter_update(void *data, obs_data_t *settings)
 		if (filter->image.loaded) {
 			filter->target = make_clut_texture_png(filter->image.format, filter->image.cx, filter->image.cy,
 							       filter->image.texture_data);
+			filter->target_dim = CLUT_3D;
+			gs_image_file_ex_free(&filter->image);
 			const float width_i = 1.0f / (float)LUT_WIDTH;
 			const float clut_scale = 1.0f - width_i;
 			const float offset = 0.5f * width_i;
@@ -295,10 +310,14 @@ static void color_grade_filter_update(void *data, obs_data_t *settings)
 			if (clut_dim == CLUT_1D) {
 				filter->target = gs_texture_create(width, 1, GS_RGBA16F, 1,
 								   (const uint8_t **)&filter->cube_data, 0);
+				filter->target_dim = CLUT_1D;
 			} else {
 				filter->target = gs_voltexture_create(width, width, width, GS_RGBA16F, 1,
 								      (const uint8_t **)&filter->cube_data, 0);
+				filter->target_dim = CLUT_3D;
 			}
+			bfree(filter->cube_data);
+			filter->cube_data = NULL;
 
 			struct vec3 domain_scale;
 			vec3_sub(&domain_scale, &filter->domain_max, &filter->domain_min);
@@ -383,7 +402,7 @@ static void color_grade_filter_destroy(void *data)
 
 	obs_enter_graphics();
 	gs_effect_destroy(filter->effect);
-	gs_voltexture_destroy(filter->target);
+	destroy_target_texture(filter);
 	gs_image_file_ex_free(&filter->image);
 	obs_leave_graphics();
 

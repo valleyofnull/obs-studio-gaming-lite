@@ -53,6 +53,10 @@ struct ffmpeg_source {
 	bool is_stinger;
 	bool is_track_matte;
 	bool log_changes;
+	int64_t saved_time;
+	bool has_saved_time;
+	bool was_paused;
+	bool closed_on_inactive;
 
 	pthread_t reconnect_thread;
 	pthread_mutex_t reconnect_mutex;
@@ -344,7 +348,7 @@ static void *ffmpeg_source_reconnect(void *data)
 	if (!s->close_when_inactive || active)
 		ffmpeg_source_open(s);
 
-	if (!s->restart_on_activate || active)
+	if ((!s->restart_on_activate && !s->close_when_inactive) || active)
 		ffmpeg_source_start(s);
 
 	return NULL;
@@ -363,7 +367,7 @@ static void ffmpeg_source_tick(void *data, float seconds)
 
 		s->destroy_media = false;
 
-		if (!s->is_local_file) {
+		if (!s->is_local_file && !(s->close_when_inactive && !obs_source_active(s->source))) {
 			pthread_mutex_lock(&s->reconnect_mutex);
 			if (!os_atomic_set_bool(&s->reconnecting, true))
 				FF_BLOG(LOG_WARNING, "Disconnected. "
@@ -478,6 +482,11 @@ static void ffmpeg_source_update(void *data, obs_data_t *settings)
 	if (should_restart_media) {
 		media_playback_destroy(s->media);
 		s->media = NULL;
+		s->destroy_media = false;
+		s->saved_time = 0;
+		s->has_saved_time = false;
+		s->was_paused = false;
+		s->closed_on_inactive = false;
 		obs_source_preload_video(s->source, NULL);
 	}
 
@@ -490,7 +499,7 @@ static void ffmpeg_source_update(void *data, obs_data_t *settings)
 		ffmpeg_source_open(s);
 
 	dump_source_info(s, input, input_format);
-	if ((!s->restart_on_activate || active) && should_restart_media)
+	if (((!s->restart_on_activate && !s->close_when_inactive) || active) && should_restart_media)
 		ffmpeg_source_start(s);
 }
 
@@ -656,8 +665,35 @@ static void ffmpeg_source_activate(void *data)
 {
 	struct ffmpeg_source *s = data;
 
-	if (s->restart_on_activate)
+	if (s->restart_on_activate) {
+		s->destroy_media = false;
+		s->has_saved_time = false;
+		s->was_paused = false;
+		s->closed_on_inactive = false;
 		obs_source_media_restart(s->source);
+	} else if (s->close_when_inactive) {
+		s->destroy_media = false;
+		if (!s->media && (s->closed_on_inactive || s->state == OBS_MEDIA_STATE_NONE)) {
+			int64_t seek_ms = s->has_saved_time ? s->saved_time : 0;
+			bool was_paused = s->has_saved_time && s->was_paused;
+			s->has_saved_time = false;
+			s->was_paused = false;
+			s->closed_on_inactive = false;
+			ffmpeg_source_start(s);
+			if (s->media) {
+				if (seek_ms > 0)
+					media_playback_seek(s->media, seek_ms);
+				if (was_paused) {
+					media_playback_play_pause(s->media, true);
+					set_media_state(s, OBS_MEDIA_STATE_PAUSED);
+				}
+			}
+		} else {
+			s->has_saved_time = false;
+			s->was_paused = false;
+			s->closed_on_inactive = false;
+		}
+	}
 }
 
 static void ffmpeg_source_deactivate(void *data)
@@ -667,9 +703,35 @@ static void ffmpeg_source_deactivate(void *data)
 	if (s->restart_on_activate) {
 		if (s->media) {
 			media_playback_stop(s->media);
+			if (s->close_when_inactive)
+				s->destroy_media = true;
 
 			if (s->is_clear_on_media_end)
 				obs_source_output_video(s->source, NULL);
+		}
+	} else if (s->close_when_inactive) {
+		if (s->media) {
+			if ((s->is_local_file || s->seekable) &&
+			    (s->state == OBS_MEDIA_STATE_PLAYING || s->state == OBS_MEDIA_STATE_PAUSED)) {
+				s->saved_time = media_playback_get_current_time(s->media);
+				s->has_saved_time = true;
+				s->was_paused = (s->state == OBS_MEDIA_STATE_PAUSED);
+			} else {
+				s->has_saved_time = false;
+				s->was_paused = false;
+			}
+
+			s->closed_on_inactive = (s->state == OBS_MEDIA_STATE_PLAYING ||
+						 s->state == OBS_MEDIA_STATE_PAUSED ||
+						 s->state == OBS_MEDIA_STATE_OPENING ||
+						 s->state == OBS_MEDIA_STATE_BUFFERING);
+			s->destroy_media = true;
+
+			if (s->is_clear_on_media_end)
+				obs_source_output_video(s->source, NULL);
+		} else if (!s->is_local_file && os_atomic_load_bool(&s->reconnecting)) {
+			s->closed_on_inactive = true;
+			stop_reconnect_thread(s);
 		}
 	}
 }

@@ -259,15 +259,22 @@ static void mask_filter_tick(void *data, float seconds)
 	pthread_mutex_unlock(&filter->pending_image_mutex);
 
 	if (filter->image.is_animated_gif) {
+		obs_source_t *parent = obs_filter_get_parent(filter->context);
+		if (!obs_source_enabled(filter->context) || !parent || !obs_source_showing(parent)) {
+			filter->last_time = 0;
+			return;
+		}
+
 		uint64_t cur_time = obs_get_video_frame_time();
 
 		if (!filter->last_time)
 			filter->last_time = cur_time;
 
-		gs_image_file_ex_tick(&filter->image, cur_time - filter->last_time);
-		obs_enter_graphics();
-		gs_image_file_ex_update_texture(&filter->image);
-		obs_leave_graphics();
+		if (gs_image_file_ex_tick(&filter->image, cur_time - filter->last_time)) {
+			obs_enter_graphics();
+			gs_image_file_ex_update_texture(&filter->image);
+			obs_leave_graphics();
+		}
 
 		filter->last_time = cur_time;
 	}

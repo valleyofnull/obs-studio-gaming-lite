@@ -161,6 +161,7 @@ struct game_capture {
 	gs_texture_t *texture;
 	gs_texture_t *extra_texture;
 	gs_texrender_t *extra_texrender;
+	uint32_t extra_unused_frames;
 	bool is_10a2_2100pq;
 	bool linear_sample;
 	struct hook_info *global_hook_info;
@@ -347,8 +348,10 @@ static void stop_capture(struct game_capture *gc)
 	gc->extra_texrender = NULL;
 	gs_texture_destroy(gc->extra_texture);
 	gc->extra_texture = NULL;
+	gc->extra_unused_frames = 0;
 	gs_texture_destroy(gc->texture);
 	gc->texture = NULL;
+	cursor_data_free(&gc->cursor_data);
 	obs_leave_graphics();
 
 	if (gc->active)
@@ -1557,6 +1560,7 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 	gc->extra_texrender = NULL;
 	gs_texture_destroy(gc->extra_texture);
 	gc->extra_texture = NULL;
+	gc->extra_unused_frames = 0;
 	gs_texture_destroy(gc->texture);
 	gc->texture = NULL;
 	gs_texture_t *const texture = gs_texture_create(gc->cx, gc->cy, format, 1, NULL, GS_DYNAMIC);
@@ -1566,27 +1570,15 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 	if (success) {
 		const bool linear_sample = format != GS_R10G10B10A2;
 
-		gs_texrender_t *extra_texrender = NULL;
-		if (!linear_sample) {
-			extra_texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-			success = extra_texrender != NULL;
-			if (!success)
-				warn("init_shmem_capture: failed to create extra texrender");
-		}
+		gc->texture_buffers[0] = (uint8_t *)gc->data + gc->shmem_data->tex1_offset;
+		gc->texture_buffers[1] = (uint8_t *)gc->data + gc->shmem_data->tex2_offset;
+		gc->convert_16bit = convert_16bit;
 
-		if (success) {
-			gc->texture_buffers[0] = (uint8_t *)gc->data + gc->shmem_data->tex1_offset;
-			gc->texture_buffers[1] = (uint8_t *)gc->data + gc->shmem_data->tex2_offset;
-			gc->convert_16bit = convert_16bit;
-
-			gc->texture = texture;
-			gc->extra_texture = NULL;
-			gc->extra_texrender = extra_texrender;
-			gc->linear_sample = linear_sample;
-			gc->copy_texture = copy_shmem_tex;
-		} else {
-			gs_texture_destroy(texture);
-		}
+		gc->texture = texture;
+		gc->extra_texture = NULL;
+		gc->extra_texrender = NULL;
+		gc->linear_sample = linear_sample;
+		gc->copy_texture = copy_shmem_tex;
 	} else {
 		warn("init_shmem_capture: failed to create texture");
 	}
@@ -1601,6 +1593,7 @@ static inline bool init_shtex_capture(struct game_capture *gc)
 	gc->extra_texrender = NULL;
 	gs_texture_destroy(gc->extra_texture);
 	gc->extra_texture = NULL;
+	gc->extra_unused_frames = 0;
 	gs_texture_destroy(gc->texture);
 	gc->texture = NULL;
 	gs_texture_t *const texture = gs_texture_open_shared(gc->shtex_data->tex_handle);
@@ -1610,32 +1603,9 @@ static inline bool init_shtex_capture(struct game_capture *gc)
 		const bool ten_bit_srgb = (format == GS_R10G10B10A2);
 		enum gs_color_format linear_format = ten_bit_srgb ? GS_RGBA16F : gs_generalize_format(format);
 		const bool linear_sample = (linear_format == format);
-		gs_texture_t *extra_texture = NULL;
-		gs_texrender_t *extra_texrender = NULL;
-		if (!linear_sample) {
-			if (ten_bit_srgb) {
-				extra_texrender = gs_texrender_create(linear_format, GS_ZS_NONE);
-				success = extra_texrender != NULL;
-				if (!success)
-					warn("init_shtex_capture: failed to create extra texrender");
-			} else {
-				extra_texture = gs_texture_create(gs_texture_get_width(texture),
-								  gs_texture_get_height(texture), linear_format, 1,
-								  NULL, 0);
-				success = extra_texture != NULL;
-				if (!success)
-					warn("init_shtex_capture: failed to create extra texture");
-			}
-		}
 
-		if (success) {
-			gc->texture = texture;
-			gc->linear_sample = linear_sample;
-			gc->extra_texture = extra_texture;
-			gc->extra_texrender = extra_texrender;
-		} else {
-			gs_texture_destroy(texture);
-		}
+		gc->texture = texture;
+		gc->linear_sample = linear_sample;
 	} else {
 		warn("init_shtex_capture: failed to open shared handle");
 	}
@@ -1901,70 +1871,67 @@ static void game_capture_render(void *data, gs_effect_t *unused)
 	const enum gs_color_space current_space = gs_get_color_space();
 	const bool texcoords_centered = obs_source_get_texcoords_centered(gc->source);
 	if (!linear_sample && !texcoords_centered) {
-		if (gs_texture_get_color_format(texture) == GS_R10G10B10A2) {
+		gc->extra_unused_frames = 0;
+		const enum gs_color_format format = gs_texture_get_color_format(texture);
+		if (format == GS_R10G10B10A2) {
+			if (!gc->extra_texrender)
+				gc->extra_texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
 			gs_texrender_t *const texrender = gc->extra_texrender;
-			gs_texrender_reset(texrender);
-			const uint32_t cx = gs_texture_get_width(texture);
-			const uint32_t cy = gs_texture_get_height(texture);
-			if (gs_texrender_begin(texrender, cx, cy)) {
-				gs_effect_t *const default_effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-				gs_enable_blending(false);
-				gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
-				gs_eparam_t *const image = gs_effect_get_param_by_name(default_effect, "image");
-				gs_effect_set_texture(image, texture);
-
-				const char *tech_name = "DrawSrgbDecompress";
-				if (gc->is_10a2_2100pq) {
-					tech_name = "DrawPQ";
-
-					const float multiplier = 10000.f / obs_get_video_sdr_white_level();
-					gs_effect_set_float(gs_effect_get_param_by_name(default_effect, "multiplier"),
-							    multiplier);
-				}
-
-				while (gs_effect_loop(default_effect, tech_name)) {
-					gs_draw_sprite(texture, 0, 0, 0);
-				}
-				gs_enable_blending(true);
-
-				gs_texrender_end(texrender);
-
-				texture = gs_texrender_get_texture(texrender);
-			}
-
-			is_10a2_compressed = false;
-		} else {
-			gs_texture_t *const extra_texture = gc->extra_texture;
-			if (extra_texture) {
-				gs_copy_texture(extra_texture, texture);
-				texture = extra_texture;
-			} else {
-				gs_texrender_t *const texrender = gc->extra_texrender;
+			if (texrender) {
 				gs_texrender_reset(texrender);
 				const uint32_t cx = gs_texture_get_width(texture);
 				const uint32_t cy = gs_texture_get_height(texture);
 				if (gs_texrender_begin(texrender, cx, cy)) {
 					gs_effect_t *const default_effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-					const bool previous = gs_framebuffer_srgb_enabled();
-					gs_enable_framebuffer_srgb(false);
 					gs_enable_blending(false);
 					gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
 					gs_eparam_t *const image = gs_effect_get_param_by_name(default_effect, "image");
 					gs_effect_set_texture(image, texture);
-					while (gs_effect_loop(default_effect, "Draw")) {
+
+					const char *tech_name = "DrawSrgbDecompress";
+					if (gc->is_10a2_2100pq) {
+						tech_name = "DrawPQ";
+
+						const float multiplier = 10000.f / obs_get_video_sdr_white_level();
+						gs_effect_set_float(
+							gs_effect_get_param_by_name(default_effect, "multiplier"),
+							multiplier);
+					}
+
+					while (gs_effect_loop(default_effect, tech_name)) {
 						gs_draw_sprite(texture, 0, 0, 0);
 					}
 					gs_enable_blending(true);
-					gs_enable_framebuffer_srgb(previous);
 
 					gs_texrender_end(texrender);
 
 					texture = gs_texrender_get_texture(texrender);
+					is_10a2_compressed = false;
+					linear_sample = true;
 				}
 			}
+		} else {
+			if (!gc->extra_texture) {
+				const enum gs_color_format linear_format = gs_generalize_format(format);
+				gc->extra_texture = gs_texture_create(gs_texture_get_width(texture),
+								      gs_texture_get_height(texture), linear_format, 1,
+								      NULL, 0);
+			}
+			gs_texture_t *const extra_texture = gc->extra_texture;
+			if (extra_texture) {
+				gs_copy_texture(extra_texture, texture);
+				texture = extra_texture;
+				linear_sample = true;
+			}
 		}
-
-		linear_sample = true;
+	} else if (gc->extra_texture || gc->extra_texrender) {
+		if (++gc->extra_unused_frames > 180) {
+			gs_texrender_destroy(gc->extra_texrender);
+			gc->extra_texrender = NULL;
+			gs_texture_destroy(gc->extra_texture);
+			gc->extra_texture = NULL;
+			gc->extra_unused_frames = 0;
+		}
 	}
 
 	gs_eparam_t *const image = gs_effect_get_param_by_name(effect, "image");

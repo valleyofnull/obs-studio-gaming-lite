@@ -69,6 +69,10 @@ static void image_source_file_changed(void *data, char *file)
 {
 	UNUSED_PARAMETER(file);
 
+	struct image_source *context = data;
+	if (!context->persistent && !context->manual_load && !obs_source_showing(context->source))
+		return;
+
 	image_source_preload_image(data);
 }
 
@@ -263,27 +267,36 @@ static void restart_gif(void *data)
 static void image_source_tick(void *data, float seconds)
 {
 	struct image_source *context = data;
-	context->update_time_elapsed += seconds;
+	const bool showing = obs_source_showing(context->source);
+	const bool unload_hidden = !context->persistent && !context->manual_load && !showing;
 
-	if (context->update_time_elapsed >= 1.0f) {
-		file_watcher_check(context->image_watcher);
-		context->update_time_elapsed = 0.0f;
+	if (!unload_hidden) {
+		context->update_time_elapsed += seconds;
+
+		if (context->update_time_elapsed >= 1.0f) {
+			file_watcher_check(context->image_watcher);
+			context->update_time_elapsed = 0.0f;
+		}
 	}
 
 	pthread_mutex_lock(&context->pending_image_mutex);
 	if (context->pending_image.loaded) {
-		obs_enter_graphics();
-		gs_image_file_ex_free(&context->image);
-		gs_image_file_ex_init_texture(&context->pending_image);
-		obs_leave_graphics();
+		if (unload_hidden) {
+			gs_image_file_ex_free(&context->pending_image);
+		} else {
+			obs_enter_graphics();
+			gs_image_file_ex_free(&context->image);
+			gs_image_file_ex_init_texture(&context->pending_image);
+			obs_leave_graphics();
 
-		context->image = context->pending_image;
-		memset(&context->pending_image, 0, sizeof(context->pending_image));
-		context->last_time = 0;
+			context->image = context->pending_image;
+			memset(&context->pending_image, 0, sizeof(context->pending_image));
+			context->last_time = 0;
+		}
 	}
 	pthread_mutex_unlock(&context->pending_image_mutex);
 
-	if (obs_source_showing(context->source) && context->image.is_animated_gif) {
+	if (showing && context->image.is_animated_gif) {
 		uint64_t cur_time = obs_get_video_frame_time();
 
 		if (!context->last_time)

@@ -9,17 +9,6 @@ static inline void init_textures(struct dc_capture *capture)
 		capture->texture = gs_texture_create(capture->width, capture->height, GS_BGRA, 1, NULL, GS_DYNAMIC);
 	} else {
 		capture->texture = gs_texture_create_gdi(capture->width, capture->height);
-
-		if (capture->texture) {
-			capture->extra_texture =
-				gs_texture_create(capture->width, capture->height, GS_BGRA, 1, NULL, 0);
-			if (!capture->extra_texture) {
-				blog(LOG_WARNING, "[dc_capture_init] Failed to "
-						  "create textures");
-				gs_texture_destroy(capture->texture);
-				capture->texture = NULL;
-			}
-		}
 	}
 
 	if (!capture->texture) {
@@ -187,10 +176,15 @@ void dc_capture_render(struct dc_capture *capture, bool texcoords_centered)
 		const bool compatibility = capture->compatibility;
 		bool linear_sample = compatibility;
 		if (!linear_sample && !texcoords_centered) {
-			gs_texture_t *const extra_texture = capture->extra_texture;
-			gs_copy_texture(extra_texture, texture);
-			texture = extra_texture;
-			linear_sample = true;
+			if (!capture->extra_texture) {
+				capture->extra_texture =
+					gs_texture_create(capture->width, capture->height, GS_BGRA, 1, NULL, 0);
+			}
+			if (capture->extra_texture) {
+				gs_copy_texture(capture->extra_texture, texture);
+				texture = capture->extra_texture;
+				linear_sample = true;
+			}
 		}
 
 		const char *tech_name = "Draw";

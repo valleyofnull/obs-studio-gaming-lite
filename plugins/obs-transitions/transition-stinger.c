@@ -440,8 +440,18 @@ static void stinger_video_tick(void *data, float seconds)
 	struct stinger_info *s = data;
 
 	if (s->track_matte_enabled) {
-		gs_texrender_reset(s->stinger_tex);
-		gs_texrender_reset(s->matte_tex);
+		if (!s->transitioning) {
+			if ((s->stinger_tex && gs_texrender_get_texture(s->stinger_tex)) ||
+			    (s->matte_tex && gs_texrender_get_texture(s->matte_tex))) {
+				obs_enter_graphics();
+				gs_texrender_release_buffers(s->stinger_tex);
+				gs_texrender_release_buffers(s->matte_tex);
+				obs_leave_graphics();
+			}
+		} else {
+			gs_texrender_reset(s->stinger_tex);
+			gs_texrender_reset(s->matte_tex);
+		}
 	}
 
 	UNUSED_PARAMETER(seconds);

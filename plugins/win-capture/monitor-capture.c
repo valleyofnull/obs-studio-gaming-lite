@@ -15,6 +15,8 @@ struct monitor_capture {
 	obs_source_t *source;
 
 	int monitor;
+	uint32_t width;
+	uint32_t height;
 	bool capture_cursor;
 	bool compatibility;
 
@@ -71,9 +73,13 @@ static void update_monitor(struct monitor_capture *capture, obs_data_t *settings
 
 	width = monitor.rect.right - monitor.rect.left;
 	height = monitor.rect.bottom - monitor.rect.top;
+	capture->width = width;
+	capture->height = height;
 
-	dc_capture_init(&capture->data, monitor.rect.left, monitor.rect.top, width, height, capture->capture_cursor,
-			capture->compatibility);
+	if (obs_source_showing(capture->source)) {
+		dc_capture_init(&capture->data, monitor.rect.left, monitor.rect.top, width, height,
+				capture->capture_cursor, capture->compatibility);
+	}
 }
 
 static inline void update_settings(struct monitor_capture *capture, obs_data_t *settings)
@@ -130,11 +136,43 @@ static void *monitor_capture_create(obs_data_t *settings, obs_source_t *source)
 	return capture;
 }
 
+static void monitor_capture_hide(void *data)
+{
+	struct monitor_capture *mc = data;
+
+	if (mc->data.valid) {
+		obs_enter_graphics();
+		dc_capture_free(&mc->data);
+		obs_leave_graphics();
+	}
+}
+
 static void monitor_capture_tick(void *data, float seconds)
 {
 	struct monitor_capture *capture = data;
 
 	if (!obs_source_showing(capture->source))
+		return;
+
+	if (!capture->data.valid) {
+		struct monitor_info monitor = {0};
+		uint32_t width, height;
+
+		monitor.desired_id = capture->monitor;
+		EnumDisplayMonitors(NULL, NULL, enum_monitor, (LPARAM)&monitor);
+
+		width = monitor.rect.right - monitor.rect.left;
+		height = monitor.rect.bottom - monitor.rect.top;
+		capture->width = width;
+		capture->height = height;
+
+		if (width && height) {
+			dc_capture_init(&capture->data, monitor.rect.left, monitor.rect.top, width, height,
+					capture->capture_cursor, capture->compatibility);
+		}
+	}
+
+	if (!capture->data.valid)
 		return;
 
 	obs_enter_graphics();
@@ -155,13 +193,13 @@ static void monitor_capture_render(void *data, gs_effect_t *effect)
 static uint32_t monitor_capture_width(void *data)
 {
 	struct monitor_capture *capture = data;
-	return capture->data.width;
+	return capture->data.valid ? capture->data.width : capture->width;
 }
 
 static uint32_t monitor_capture_height(void *data)
 {
 	struct monitor_capture *capture = data;
-	return capture->data.height;
+	return capture->data.valid ? capture->data.height : capture->height;
 }
 
 static BOOL CALLBACK enum_monitor_props(HMONITOR handle, HDC hdc, LPRECT rect, LPARAM param)
@@ -226,6 +264,7 @@ struct obs_source_info monitor_capture_info = {
 	.destroy = monitor_capture_destroy,
 	.video_render = monitor_capture_render,
 	.video_tick = monitor_capture_tick,
+	.hide = monitor_capture_hide,
 	.update = monitor_capture_update,
 	.get_width = monitor_capture_width,
 	.get_height = monitor_capture_height,

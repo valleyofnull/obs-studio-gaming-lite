@@ -18,12 +18,103 @@
 
 #include "media-playback.h"
 #include "media.h"
+#include <libavutil/hwcontext.h>
 #include <libavutil/mastering_display_metadata.h>
 
 enum AVHWDeviceType hw_priority[] = {
+#ifdef _WIN32
+	AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2, AV_HWDEVICE_TYPE_QSV,
+	AV_HWDEVICE_TYPE_CUDA,    AV_HWDEVICE_TYPE_NONE,
+#else
 	AV_HWDEVICE_TYPE_CUDA,  AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2,        AV_HWDEVICE_TYPE_VAAPI,
 	AV_HWDEVICE_TYPE_VDPAU, AV_HWDEVICE_TYPE_QSV,     AV_HWDEVICE_TYPE_VIDEOTOOLBOX, AV_HWDEVICE_TYPE_NONE,
+#endif
 };
+
+#define MAX_SHARED_HW_CTXS 8
+
+struct shared_hw_ctx_entry {
+	enum AVHWDeviceType type;
+	AVBufferRef *ctx;
+	int refs;
+};
+
+static pthread_mutex_t shared_hw_ctx_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct shared_hw_ctx_entry shared_hw_ctxs[MAX_SHARED_HW_CTXS];
+
+static AVBufferRef *acquire_shared_hw_ctx(enum AVHWDeviceType type)
+{
+	AVBufferRef *ref = NULL;
+	struct shared_hw_ctx_entry *free_slot = NULL;
+
+	pthread_mutex_lock(&shared_hw_ctx_mutex);
+
+	for (size_t i = 0; i < MAX_SHARED_HW_CTXS; i++) {
+		if (shared_hw_ctxs[i].ctx) {
+			if (shared_hw_ctxs[i].type == type) {
+				ref = av_buffer_ref(shared_hw_ctxs[i].ctx);
+				if (ref)
+					shared_hw_ctxs[i].refs++;
+				pthread_mutex_unlock(&shared_hw_ctx_mutex);
+				return ref;
+			}
+		} else if (!free_slot) {
+			free_slot = &shared_hw_ctxs[i];
+		}
+	}
+
+	AVBufferRef *new_ctx = NULL;
+	int ret = av_hwdevice_ctx_create(&new_ctx, type, NULL, NULL, 0);
+	if (ret != 0 || !new_ctx) {
+		pthread_mutex_unlock(&shared_hw_ctx_mutex);
+		return NULL;
+	}
+
+	if (free_slot) {
+		ref = av_buffer_ref(new_ctx);
+		if (!ref) {
+			av_buffer_unref(&new_ctx);
+			pthread_mutex_unlock(&shared_hw_ctx_mutex);
+			return NULL;
+		}
+		free_slot->type = type;
+		free_slot->ctx = new_ctx;
+		free_slot->refs = 1;
+	} else {
+		ref = new_ctx;
+	}
+
+	pthread_mutex_unlock(&shared_hw_ctx_mutex);
+	return ref;
+}
+
+static void release_shared_hw_ctx(AVBufferRef **hw_ctx)
+{
+	if (!hw_ctx || !*hw_ctx)
+		return;
+
+	uint8_t *data = (*hw_ctx)->data;
+	enum AVHWDeviceType type = ((AVHWDeviceContext *)data)->type;
+	AVBufferRef *master_to_free = NULL;
+
+	pthread_mutex_lock(&shared_hw_ctx_mutex);
+	for (size_t i = 0; i < MAX_SHARED_HW_CTXS; i++) {
+		if (shared_hw_ctxs[i].ctx && shared_hw_ctxs[i].type == type && shared_hw_ctxs[i].ctx->data == data) {
+			if (--shared_hw_ctxs[i].refs <= 0) {
+				master_to_free = shared_hw_ctxs[i].ctx;
+				shared_hw_ctxs[i].ctx = NULL;
+				shared_hw_ctxs[i].type = AV_HWDEVICE_TYPE_NONE;
+				shared_hw_ctxs[i].refs = 0;
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&shared_hw_ctx_mutex);
+
+	av_buffer_unref(hw_ctx);
+	if (master_to_free)
+		av_buffer_unref(&master_to_free);
+}
 
 static bool has_hw_type(const AVCodec **c, enum AVHWDeviceType type, enum AVPixelFormat *hw_format)
 {
@@ -56,8 +147,8 @@ static void init_hw_decoder(struct mp_decode *d, AVBufferRef **hw_ctx)
 
 	while (*priority != AV_HWDEVICE_TYPE_NONE) {
 		if (has_hw_type(&d->codec, *priority, &d->hw_format)) {
-			int ret = av_hwdevice_ctx_create(hw_ctx, *priority, NULL, NULL, 0);
-			if (ret == 0)
+			*hw_ctx = acquire_shared_hw_ctx(*priority);
+			if (*hw_ctx)
 				break;
 		}
 
@@ -76,7 +167,7 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 
 	c = avcodec_alloc_context3(d->codec);
 	if (!c) {
-		av_buffer_unref(&hw_ctx);
+		release_shared_hw_ctx(&hw_ctx);
 		blog(LOG_WARNING, "MP: Failed to allocate context");
 		return -1;
 	}
@@ -93,9 +184,13 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 		d->hw = true;
 	}
 
-	if (c->thread_count == 1 && c->codec_id != AV_CODEC_ID_PNG && c->codec_id != AV_CODEC_ID_TIFF &&
-	    c->codec_id != AV_CODEC_ID_JPEG2000 && c->codec_id != AV_CODEC_ID_MPEG4 && c->codec_id != AV_CODEC_ID_WEBP)
-		c->thread_count = 0;
+	if (d->hw) {
+		c->thread_count = 1;
+	} else if (!d->audio && c->thread_count <= 1 && c->codec_id != AV_CODEC_ID_PNG &&
+		   c->codec_id != AV_CODEC_ID_TIFF && c->codec_id != AV_CODEC_ID_JPEG2000 &&
+		   c->codec_id != AV_CODEC_ID_MPEG4 && c->codec_id != AV_CODEC_ID_WEBP) {
+		c->thread_count = (c->width > 1920) ? 6 : 4;
+	}
 
 	ret = avcodec_open2(c, d->codec, NULL);
 	if (ret < 0)
@@ -107,9 +202,10 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 fail:
 	if (d->hw_ctx == hw_ctx)
 		d->hw_ctx = NULL;
-	av_buffer_unref(&hw_ctx);
+	d->hw = false;
 	avcodec_free_context(&c);
 	avcodec_free_context(&d->decoder);
+	release_shared_hw_ctx(&hw_ctx);
 
 	return ret;
 }
@@ -248,7 +344,7 @@ void mp_decode_free(struct mp_decode *d)
 	}
 
 	if (d->hw_ctx) {
-		av_buffer_unref(&d->hw_ctx);
+		release_shared_hw_ctx(&d->hw_ctx);
 	}
 
 	memset(d, 0, sizeof(*d));
@@ -321,6 +417,7 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 		if (err == 0) {
 			err = av_frame_copy_props(d->sw_frame, d->hw_frame);
 		}
+		av_frame_unref(d->hw_frame);
 		if (err) {
 			ret = 0;
 			*got_frame = false;
@@ -397,13 +494,13 @@ bool mp_decode_next(struct mp_decode *d)
 	if (d->frame_ready) {
 		int64_t last_pts = d->frame_pts;
 
-		if (d->in_frame->best_effort_timestamp == AV_NOPTS_VALUE)
+		if (d->frame->best_effort_timestamp == AV_NOPTS_VALUE)
 			d->frame_pts = d->next_pts;
 		else
-			d->frame_pts = av_rescale_q(d->in_frame->best_effort_timestamp, d->stream->time_base,
+			d->frame_pts = av_rescale_q(d->frame->best_effort_timestamp, d->stream->time_base,
 						    (AVRational){1, 1000000000});
 
-		int64_t duration = d->in_frame->duration;
+		int64_t duration = d->frame->duration;
 		if (!duration)
 			duration = get_estimated_duration(d, last_pts);
 		else
@@ -425,6 +522,10 @@ void mp_decode_flush(struct mp_decode *d)
 {
 	avcodec_flush_buffers(d->decoder);
 	mp_decode_clear_packets(d);
+	if (d->hw_frame)
+		av_frame_unref(d->hw_frame);
+	if (d->sw_frame)
+		av_frame_unref(d->sw_frame);
 	d->eof = false;
 	d->frame_pts = 0;
 	d->frame_ready = false;

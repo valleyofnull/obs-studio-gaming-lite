@@ -1200,6 +1200,8 @@ inline bool DShowInput::Activate(obs_data_t *settings)
 inline void DShowInput::Deactivate()
 {
 	device.ResetGraph();
+	ffmpeg_decode_free(video_decoder);
+	ffmpeg_decode_free(audio_decoder);
 	obs_source_output_video2(source, nullptr);
 }
 

@@ -158,10 +158,18 @@ static inline struct mp_decode *get_packet_decoder(mp_media_t *media, const AVPa
 	return NULL;
 }
 
+#define MAX_PACKET_POOL_SIZE 64
+
 void mp_media_free_packet(struct mp_media *media, AVPacket *pkt)
 {
+	if (!pkt)
+		return;
+
 	av_packet_unref(pkt);
-	da_push_back(media->packet_pool, &pkt);
+	if (media->packet_pool.num < MAX_PACKET_POOL_SIZE)
+		da_push_back(media->packet_pool, &pkt);
+	else
+		av_packet_free(&pkt);
 }
 
 static int mp_media_next_packet(mp_media_t *media)
@@ -179,6 +187,7 @@ static int mp_media_next_packet(mp_media_t *media)
 	if (ret < 0) {
 		if (ret != AVERROR_EOF && ret != AVERROR_EXIT)
 			blog(LOG_WARNING, "MP: av_read_frame failed: %s (%d)", av_err2str(ret), ret);
+		mp_media_free_packet(media, pkt);
 		return ret;
 	}
 

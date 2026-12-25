@@ -34,6 +34,7 @@ struct async_delay_data {
 	uint64_t last_audio_ts;
 	uint64_t interval;
 	uint64_t samplerate;
+	float idle_sec;
 	bool video_delay_reached;
 	bool audio_delay_reached;
 	bool reset_video;
@@ -153,6 +154,17 @@ static struct obs_source_frame *async_delay_filter_video(void *data, struct obs_
 	struct obs_source_frame *output;
 	uint64_t cur_interval;
 
+	if (filter->idle_sec >= 2.0f) {
+		if (!parent || !obs_source_showing(parent)) {
+			if (filter->video_frames.size) {
+				free_video_data(filter, parent);
+				filter->video_delay_reached = false;
+			}
+			return frame;
+		}
+		filter->idle_sec = 0.0f;
+	}
+
 	if (filter->reset_video || is_timestamp_jump(frame->timestamp, filter->last_video_ts)) {
 		free_video_data(filter, parent);
 		filter->video_delay_reached = false;
@@ -222,6 +234,31 @@ static struct obs_audio_data *async_delay_filter_audio(void *data, struct obs_au
 }
 #endif
 
+static void async_delay_filter_tick(void *data, float seconds)
+{
+	struct async_delay_data *filter = data;
+	obs_source_t *parent = obs_filter_get_parent(filter->context);
+	const bool active = obs_source_enabled(filter->context) && parent && obs_source_showing(parent);
+
+	if (!active) {
+		filter->idle_sec += seconds;
+		if (filter->idle_sec >= 2.0f) {
+			if (filter->video_frames.size) {
+				free_video_data(filter, parent);
+				filter->video_delay_reached = false;
+			}
+#ifdef DELAY_AUDIO
+			if (filter->audio_frames.size) {
+				free_audio_data(filter);
+				filter->audio_delay_reached = false;
+			}
+#endif
+		}
+	} else {
+		filter->idle_sec = 0.0f;
+	}
+}
+
 struct obs_source_info async_delay_filter = {
 	.id = "async_delay_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
@@ -231,6 +268,7 @@ struct obs_source_info async_delay_filter = {
 	.destroy = async_delay_filter_destroy,
 	.update = async_delay_filter_update,
 	.get_properties = async_delay_filter_properties,
+	.video_tick = async_delay_filter_tick,
 	.filter_video = async_delay_filter_video,
 #ifdef DELAY_AUDIO
 	.filter_audio = async_delay_filter_audio,

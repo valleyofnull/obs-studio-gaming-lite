@@ -89,7 +89,7 @@ enum behavior {
 	BEHAVIOR_ALWAYS_PLAY,
 };
 
-#define SLIDE_BUFFER_COUNT 5
+#define SLIDE_BUFFER_COUNT 1
 
 struct active_slides {
 	struct deque prev;

@@ -18,6 +18,7 @@ struct gpu_delay_filter_data {
 	uint64_t interval_ns;
 	uint32_t cx;
 	uint32_t cy;
+	float idle_sec;
 	bool target_valid;
 	bool processed_frame;
 };
@@ -139,6 +140,7 @@ static void gpu_delay_filter_update(void *data, obs_data_t *s)
 	f->cx = 0;
 	f->cy = 0;
 	f->interval_ns = 0;
+	f->idle_sec = 0.0f;
 	free_textures(f);
 }
 
@@ -172,11 +174,27 @@ static void gpu_delay_filter_destroy(void *data)
 
 static void gpu_delay_filter_tick(void *data, float t)
 {
-	UNUSED_PARAMETER(t);
-
 	struct gpu_delay_filter_data *f = data;
 
 	f->processed_frame = false;
+
+	obs_source_t *parent = obs_filter_get_parent(f->context);
+	const bool active = obs_source_enabled(f->context) && parent && obs_source_showing(parent);
+	if (!active) {
+		f->idle_sec += t;
+		if (f->idle_sec >= 2.0f) {
+			if (f->frames.size > 0) {
+				free_textures(f);
+				f->cx = 0;
+				f->cy = 0;
+				f->interval_ns = 0;
+			}
+			f->target_valid = false;
+			return;
+		}
+	} else {
+		f->idle_sec = 0.0f;
+	}
 
 	if (check_size(f))
 		return;
