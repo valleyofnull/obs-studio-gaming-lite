@@ -76,6 +76,7 @@ struct obs_volmeter {
 
 	float magnitude[MAX_AUDIO_CHANNELS];
 	float peak[MAX_AUDIO_CHANNELS];
+	volatile bool suspended;
 };
 
 static float cubic_def_to_db(const float def)
@@ -462,6 +463,8 @@ static void volmeter_process_peak(obs_volmeter_t *volmeter, const struct audio_d
 static void volmeter_process_magnitude(obs_volmeter_t *volmeter, const struct audio_data *data, int nr_channels)
 {
 	size_t nr_samples = data->frames;
+	if (!nr_samples)
+		return;
 
 	int channel_nr = 0;
 	for (int plane_nr = 0; channel_nr < nr_channels; plane_nr++) {
@@ -470,28 +473,45 @@ static void volmeter_process_magnitude(obs_volmeter_t *volmeter, const struct au
 			continue;
 		}
 
-		float sum = 0.0;
-		for (size_t i = 0; i < nr_samples; i++) {
+		float sum = 0.0f;
+		size_t i = 0;
+#ifndef NO_INTRINSICS
+		__m128 vsum = _mm_setzero_ps();
+		for (; (i + 3) < nr_samples; i += 4) {
+			__m128 s = _mm_loadu_ps(&samples[i]);
+			vsum = _mm_add_ps(vsum, _mm_mul_ps(s, s));
+		}
+		__m128 shuf = _mm_movehl_ps(vsum, vsum);
+		vsum = _mm_add_ps(vsum, shuf);
+		shuf = _mm_shuffle_ps(vsum, vsum, 1);
+		vsum = _mm_add_ss(vsum, shuf);
+		sum = _mm_cvtss_f32(vsum);
+#endif
+		for (; i < nr_samples; i++) {
 			float sample = samples[i];
 			sum += sample * sample;
 		}
-		volmeter->magnitude[channel_nr] = sqrtf(sum / nr_samples);
+		volmeter->magnitude[channel_nr] = sqrtf(sum / (float)nr_samples);
 
 		channel_nr++;
 	}
 }
 
-static void volmeter_process_audio_data(obs_volmeter_t *volmeter, const struct audio_data *data)
+static int volmeter_process_audio_data(obs_volmeter_t *volmeter, const struct audio_data *data)
 {
 	int nr_channels = get_nr_channels_from_audio_data(data);
 
 	volmeter_process_peak(volmeter, data, nr_channels);
 	volmeter_process_magnitude(volmeter, data, nr_channels);
+	return nr_channels;
 }
 
 static void volmeter_source_data_received(void *vptr, obs_source_t *source, const struct audio_data *data, bool muted)
 {
 	struct obs_volmeter *volmeter = (struct obs_volmeter *)vptr;
+	if (os_atomic_load_bool(&volmeter->suspended))
+		return;
+
 	float mul;
 	float magnitude[MAX_AUDIO_CHANNELS];
 	float peak[MAX_AUDIO_CHANNELS];
@@ -499,18 +519,28 @@ static void volmeter_source_data_received(void *vptr, obs_source_t *source, cons
 
 	pthread_mutex_lock(&volmeter->mutex);
 
-	volmeter_process_audio_data(volmeter, data);
+	if (os_atomic_load_bool(&volmeter->suspended)) {
+		pthread_mutex_unlock(&volmeter->mutex);
+		return;
+	}
+
+	int nr_channels = volmeter_process_audio_data(volmeter, data);
 
 	// Adjust magnitude/peak based on the volume level set by the user.
 	// And convert to dB.
 	mul = muted && !obs_source_muted(source) ? 0.0f : db_to_mul(volmeter->cur_db);
-	for (int channel_nr = 0; channel_nr < MAX_AUDIO_CHANNELS; channel_nr++) {
+	for (int channel_nr = 0; channel_nr < nr_channels; channel_nr++) {
 		magnitude[channel_nr] = mul_to_db(volmeter->magnitude[channel_nr] * mul);
 		peak[channel_nr] = mul_to_db(volmeter->peak[channel_nr] * mul);
 
 		/* The input-peak is NOT adjusted with volume, so that the user
 		 * can check the input-gain. */
 		input_peak[channel_nr] = mul_to_db(volmeter->peak[channel_nr]);
+	}
+	for (int channel_nr = nr_channels; channel_nr < MAX_AUDIO_CHANNELS; channel_nr++) {
+		magnitude[channel_nr] = -INFINITY;
+		peak[channel_nr] = -INFINITY;
+		input_peak[channel_nr] = -INFINITY;
 	}
 
 	pthread_mutex_unlock(&volmeter->mutex);
@@ -815,6 +845,13 @@ void obs_volmeter_set_peak_meter_type(obs_volmeter_t *volmeter, enum obs_peak_me
 	pthread_mutex_lock(&volmeter->mutex);
 	volmeter->peak_meter_type = peak_meter_type;
 	pthread_mutex_unlock(&volmeter->mutex);
+}
+
+void obs_volmeter_set_suspended(obs_volmeter_t *volmeter, bool suspended)
+{
+	if (!volmeter)
+		return;
+	os_atomic_set_bool(&volmeter->suspended, suspended);
 }
 
 int obs_volmeter_get_nr_channels(obs_volmeter_t *volmeter)

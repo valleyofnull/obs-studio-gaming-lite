@@ -426,14 +426,12 @@ static void enable_deinterlacing(obs_source_t *source, enum obs_deinterlace_mode
 static void disable_deinterlacing(obs_source_t *source)
 {
 	obs_enter_graphics();
-	gs_texture_destroy(source->async_prev_textures[0]);
-	gs_texture_destroy(source->async_prev_textures[1]);
-	gs_texture_destroy(source->async_prev_textures[2]);
+	for (size_t c = 0; c < MAX_AV_PLANES; c++) {
+		gs_texture_destroy(source->async_prev_textures[c]);
+		source->async_prev_textures[c] = NULL;
+	}
 	gs_texrender_destroy(source->async_prev_texrender);
 	source->deinterlace_mode = OBS_DEINTERLACE_MODE_DISABLE;
-	source->async_prev_textures[0] = NULL;
-	source->async_prev_textures[1] = NULL;
-	source->async_prev_textures[2] = NULL;
 	source->async_prev_texrender = NULL;
 	obs_leave_graphics();
 }

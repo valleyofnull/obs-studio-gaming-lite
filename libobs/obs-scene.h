@@ -73,6 +73,10 @@ struct obs_scene_item {
 	struct vec2 box_scale;
 	struct matrix4 draw_transform;
 
+	struct vec2 aabb_min;
+	struct vec2 aabb_max;
+	bool aabb_valid;
+
 	enum obs_bounds_type bounds_type;
 	uint32_t bounds_align;
 	struct vec2 bounds;

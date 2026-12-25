@@ -17,6 +17,7 @@
 
 #include <inttypes.h>
 #include "obs-internal.h"
+#include "util/sse-intrin.h"
 #include "util/util_uint64.h"
 
 struct ts_info {
@@ -87,11 +88,15 @@ static inline size_t convert_time_to_frames(size_t sample_rate, uint64_t t)
 	return (size_t)util_mul_div64(t, sample_rate, 1000000000ULL);
 }
 
-static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *source, size_t channels, size_t sample_rate,
-			     struct ts_info *ts)
+static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *source, uint32_t active_mixers,
+			     size_t channels, size_t sample_rate, struct ts_info *ts)
 {
 	size_t total_floats = AUDIO_OUTPUT_FRAMES;
 	size_t start_point = 0;
+
+	uint32_t mask = active_mixers & source->audio_rendered_mixes;
+	if (!mask)
+		return;
 
 	if (source->audio_ts < ts->start || ts->end <= source->audio_ts)
 		return;
@@ -105,16 +110,22 @@ static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *sour
 	}
 
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
+		if (!(mask & (1u << mix_idx)))
+			continue;
+
 		for (size_t ch = 0; ch < channels; ch++) {
-			register float *mix = mixes[mix_idx].data[ch];
-			register float *aud = source->audio_output_buf[mix_idx][ch];
-			register float *end;
-
-			mix += start_point;
-			end = aud + total_floats;
-
-			while (aud < end)
-				*(mix++) += *(aud++);
+			float *mix = mixes[mix_idx].data[ch] + start_point;
+			const float *aud = source->audio_output_buf[mix_idx][ch];
+			size_t i = 0;
+#ifndef NO_INTRINSICS
+			for (; (i + 3) < total_floats; i += 4) {
+				__m128 m = _mm_loadu_ps(&mix[i]);
+				__m128 a = _mm_loadu_ps(&aud[i]);
+				_mm_storeu_ps(&mix[i], _mm_add_ps(m, a));
+			}
+#endif
+			for (; i < total_floats; i++)
+				mix[i] += aud[i];
 		}
 	}
 }
@@ -531,6 +542,7 @@ static inline void clear_audio_output_buf(obs_source_t *source, obs_source_t *du
 	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
 		uint32_t mix_and_val = (1 << mix);
 		if ((aoc_mixers & mix_and_val) && (source_mixers & mix_and_val)) {
+			source->audio_rendered_mixes &= ~mix_and_val;
 			for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++) {
 				float *buf = source->audio_output_buf[mix][ch];
 				if (buf)
@@ -676,7 +688,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 	/* ------------------------------------------------ */
 	/* mix audio */
-	if (!audio->buffering_wait_ticks) {
+	if (!audio->buffering_wait_ticks && mixers) {
 		for (size_t i = 0; i < audio->root_nodes.num; i++) {
 			obs_source_t *source = audio->root_nodes.array[i];
 
@@ -686,7 +698,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 			pthread_mutex_lock(&source->audio_buf_mutex);
 
 			if (source->audio_output_buf[0][0] && source->audio_ts)
-				mix_audio(mixes, source, channels, sample_rate, &ts);
+				mix_audio(mixes, source, mixers, channels, sample_rate, &ts);
 
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 		}

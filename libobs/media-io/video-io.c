@@ -89,6 +89,7 @@ struct video_output {
 
 	struct video_output *parent;
 
+	bool raw_initialized;
 	volatile bool raw_active;
 	volatile long gpu_refs;
 };
@@ -236,6 +237,28 @@ static inline void init_cache(struct video_output *video)
 	video->available_frames = video->info.cache_size;
 }
 
+static bool video_output_ensure_raw(struct video_output *video)
+{
+	if (video->raw_initialized)
+		return true;
+	if (video->stop)
+		return false;
+
+	init_cache(video);
+
+	if (pthread_create(&video->thread, NULL, video_thread, video) != 0) {
+		for (size_t i = 0; i < video->info.cache_size; i++) {
+			video_frame_free((struct video_frame *)&video->cache[i]);
+			memset(&video->cache[i], 0, sizeof(video->cache[i]));
+		}
+		video->available_frames = 0;
+		return false;
+	}
+
+	video->raw_initialized = true;
+	return true;
+}
+
 int video_output_open(video_t **video, struct video_output_info *info)
 {
 	struct video_output *out;
@@ -256,16 +279,10 @@ int video_output_open(video_t **video, struct video_output_info *info)
 		goto fail1;
 	if (os_sem_init(&out->update_semaphore, 0) != 0)
 		goto fail2;
-	if (pthread_create(&out->thread, NULL, video_thread, out) != 0)
-		goto fail3;
-
-	init_cache(out);
 
 	*video = out;
 	return VIDEO_OUTPUT_SUCCESS;
 
-fail3:
-	os_sem_destroy(out->update_semaphore);
 fail2:
 	pthread_mutex_destroy(&out->input_mutex);
 fail1:
@@ -288,8 +305,10 @@ void video_output_close(video_t *video)
 		video_input_free(&video->inputs.array[i]);
 	da_free(video->inputs);
 
-	for (size_t i = 0; i < video->info.cache_size; i++)
-		video_frame_free((struct video_frame *)&video->cache[i]);
+	if (video->raw_initialized) {
+		for (size_t i = 0; i < video->info.cache_size; i++)
+			video_frame_free((struct video_frame *)&video->cache[i]);
+	}
 
 	pthread_mutex_unlock(&video->input_mutex);
 	os_sem_destroy(video->update_semaphore);
@@ -432,6 +451,10 @@ bool video_output_connect2(video_t *video, const struct video_scale_info *conver
 			input.conversion.height = video->info.height;
 
 		success = video_input_init(&input, video);
+		if (success && !video_output_ensure_raw(video)) {
+			video_input_free(&input);
+			success = false;
+		}
 		if (success) {
 			if (video->inputs.num == 0) {
 				if (!os_atomic_load_long(&video->gpu_refs)) {
@@ -518,6 +541,11 @@ bool video_output_lock_frame(video_t *video, struct video_frame *frame, int coun
 
 	pthread_mutex_lock(&video->data_mutex);
 
+	if (!video->raw_initialized) {
+		pthread_mutex_unlock(&video->data_mutex);
+		return false;
+	}
+
 	if (video->available_frames == 0) {
 		video->cache[video->last_added].count += count;
 		video->cache[video->last_added].skipped += count;
@@ -573,8 +601,12 @@ void video_output_stop(video_t *video)
 
 	video = get_root(video);
 
-	if (!video->stop) {
-		video->stop = true;
+	pthread_mutex_lock(&video->input_mutex);
+	bool join_thread = !video->stop && video->raw_initialized;
+	video->stop = true;
+	pthread_mutex_unlock(&video->input_mutex);
+
+	if (join_thread) {
 		os_sem_post(video->update_semaphore);
 		pthread_join(video->thread, &thread_ret);
 	}

@@ -226,6 +226,14 @@ EXPORT void obs_volmeter_detach_source(obs_volmeter_t *volmeter);
 EXPORT void obs_volmeter_set_peak_meter_type(obs_volmeter_t *volmeter, enum obs_peak_meter_type peak_meter_type);
 
 /**
+ * @brief Suspend or resume audio level processing on a volume meter.
+ *
+ * When suspended (e.g. while UI is minimized or hidden), incoming audio
+ * packets skip RMS/peak DSP and callback emission with zero lock contention.
+ */
+EXPORT void obs_volmeter_set_suspended(obs_volmeter_t *volmeter, bool suspended);
+
+/**
  * @brief Get the number of channels which are configured for this source.
  * @param volmeter pointer to the volume meter object
  */

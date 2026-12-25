@@ -464,6 +464,9 @@ static inline void create_binding(obs_hotkey_t *hotkey, obs_key_combination_t co
 	binding->key = combo;
 	binding->hotkey_id = hotkey->id;
 	binding->hotkey = hotkey;
+
+	if (obs->hotkeys.wake_event)
+		os_event_signal(obs->hotkeys.wake_event);
 }
 
 static inline void load_binding(obs_hotkey_t *hotkey, obs_data_t *data)
@@ -1006,7 +1009,10 @@ static inline bool is_pressed(obs_key_t key)
 
 static inline void press_released_binding(obs_hotkey_binding_t *binding)
 {
-	binding->pressed = true;
+	if (!binding->pressed) {
+		binding->pressed = true;
+		obs->hotkeys.pressed_bindings_count++;
+	}
 
 	obs_hotkey_t *hotkey = binding->hotkey;
 	if (hotkey->pressed++)
@@ -1020,7 +1026,11 @@ static inline void press_released_binding(obs_hotkey_binding_t *binding)
 
 static inline void release_pressed_binding(obs_hotkey_binding_t *binding)
 {
-	binding->pressed = false;
+	if (binding->pressed) {
+		binding->pressed = false;
+		if (obs->hotkeys.pressed_bindings_count > 0)
+			obs->hotkeys.pressed_bindings_count--;
+	}
 
 	obs_hotkey_t *hotkey = binding->hotkey;
 	if (--hotkey->pressed)
@@ -1113,6 +1123,8 @@ void obs_hotkey_enable_background_press(bool enable)
 		return;
 
 	obs->hotkeys.thread_disable_press = !enable;
+	if (enable && obs->hotkeys.wake_event && obs->hotkeys.bindings.num > 0)
+		os_event_signal(obs->hotkeys.wake_event);
 	unlock();
 }
 
@@ -1134,6 +1146,11 @@ static inline bool query_hotkey(void *data, size_t idx, obs_hotkey_binding_t *bi
 
 static inline void query_hotkeys()
 {
+#ifdef _WIN32
+	int8_t vk_cache[256];
+	memset(vk_cache, -1, sizeof(vk_cache));
+	obs_hotkeys_platform_set_vk_cache(obs->hotkeys.platform_context, vk_cache);
+#endif
 	uint32_t modifiers = 0;
 	if (is_pressed(OBS_KEY_SHIFT))
 		modifiers |= INTERACT_SHIFT_KEY;
@@ -1150,6 +1167,9 @@ static inline void query_hotkeys()
 		obs->hotkeys.strict_modifiers,
 	};
 	enum_bindings(query_hotkey, &param);
+#ifdef _WIN32
+	obs_hotkeys_platform_set_vk_cache(obs->hotkeys.platform_context, NULL);
+#endif
 }
 
 #define NBSP "\xC2\xA0"
@@ -1164,13 +1184,34 @@ void *obs_hotkey_thread(void *arg)
 		profile_store_name(obs_get_profiler_name_store(), "obs_hotkey_thread(%g" NBSP "ms)", 25.);
 	profile_register_root(hotkey_thread_name, (uint64_t)25000000);
 
-	while (os_event_timedwait(obs->hotkeys.stop_event, 25) == ETIMEDOUT) {
+	while (true) {
+		bool idle = false;
+		if (lock()) {
+			idle = (obs->hotkeys.bindings.num == 0) ||
+			       (obs->hotkeys.thread_disable_press && obs->hotkeys.pressed_bindings_count == 0);
+			unlock();
+		}
+
+		if (idle && obs->hotkeys.wake_event) {
+			if (os_event_try(obs->hotkeys.stop_event) != EAGAIN)
+				break;
+			os_event_wait(obs->hotkeys.wake_event);
+			if (os_event_try(obs->hotkeys.stop_event) != EAGAIN)
+				break;
+		} else {
+			if (os_event_timedwait(obs->hotkeys.stop_event, 25) != ETIMEDOUT)
+				break;
+		}
+
 		if (!lock())
 			continue;
 
-		profile_start(hotkey_thread_name);
-		query_hotkeys();
-		profile_end(hotkey_thread_name);
+		if (obs->hotkeys.bindings.num > 0 &&
+		    (!obs->hotkeys.thread_disable_press || obs->hotkeys.pressed_bindings_count > 0)) {
+			profile_start(hotkey_thread_name);
+			query_hotkeys();
+			profile_end(hotkey_thread_name);
+		}
 
 		unlock();
 

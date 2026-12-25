@@ -248,7 +248,7 @@ static void merge_call(profile_entry *entry, profile_call *call, profile_call *p
 #endif
 }
 
-static bool enabled = false;
+static volatile bool enabled = false;
 static pthread_mutex_t root_mutex = PTHREAD_MUTEX_INITIALIZER;
 static DARRAY(profile_root_entry) root_entries;
 
@@ -258,14 +258,14 @@ static THREAD_LOCAL bool thread_enabled = true;
 void profiler_start(void)
 {
 	pthread_mutex_lock(&root_mutex);
-	enabled = true;
+	os_atomic_store_bool(&enabled, true);
 	pthread_mutex_unlock(&root_mutex);
 }
 
 void profiler_stop(void)
 {
 	pthread_mutex_lock(&root_mutex);
-	enabled = false;
+	os_atomic_store_bool(&enabled, false);
 	pthread_mutex_unlock(&root_mutex);
 }
 
@@ -274,15 +274,23 @@ void profile_reenable_thread(void)
 	if (thread_enabled)
 		return;
 
+	if (!os_atomic_load_bool(&enabled))
+		return;
+
 	pthread_mutex_lock(&root_mutex);
-	thread_enabled = enabled;
+	thread_enabled = os_atomic_load_bool(&enabled);
 	pthread_mutex_unlock(&root_mutex);
 }
 
 static bool lock_root(void)
 {
+	if (!os_atomic_load_bool(&enabled)) {
+		thread_enabled = false;
+		return false;
+	}
+
 	pthread_mutex_lock(&root_mutex);
-	if (!enabled) {
+	if (!os_atomic_load_bool(&enabled)) {
 		pthread_mutex_unlock(&root_mutex);
 		thread_enabled = false;
 		return false;
@@ -384,9 +392,10 @@ void profile_start(const char *name)
 
 void profile_end(const char *name)
 {
-	uint64_t end = os_gettime_ns();
 	if (!thread_enabled)
 		return;
+
+	uint64_t end = os_gettime_ns();
 
 	profile_call *call = thread_context;
 	if (!call) {
@@ -769,7 +778,7 @@ void profiler_free(void)
 	DARRAY(profile_root_entry) old_root_entries = {0};
 
 	pthread_mutex_lock(&root_mutex);
-	enabled = false;
+	os_atomic_store_bool(&enabled, false);
 	da_move(old_root_entries, root_entries);
 	pthread_mutex_unlock(&root_mutex);
 

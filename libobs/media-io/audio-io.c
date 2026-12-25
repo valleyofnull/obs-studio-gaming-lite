@@ -24,6 +24,7 @@
 #include "../util/platform.h"
 #include "../util/profiler.h"
 #include "../util/util_uint64.h"
+#include "../util/sse-intrin.h"
 
 #include "audio-io.h"
 #include "audio-resampler.h"
@@ -58,6 +59,7 @@ static inline void audio_input_free(struct audio_input *input)
 
 struct audio_mix {
 	DARRAY(struct audio_input) inputs;
+	size_t unclamped_input_count;
 	float buffer[MAX_AUDIO_CHANNELS][AUDIO_OUTPUT_FRAMES];
 	float buffer_unclamped[MAX_AUDIO_CHANNELS][AUDIO_OUTPUT_FRAMES];
 };
@@ -129,29 +131,47 @@ static inline void do_audio_output(struct audio_output *audio, size_t mix_idx, u
 	pthread_mutex_unlock(&audio->input_mutex);
 }
 
-static inline void clamp_audio_output(struct audio_output *audio, size_t bytes)
+static inline void clamp_audio_output(struct audio_output *audio, size_t bytes, uint32_t active_mixes)
 {
 	size_t float_size = bytes / sizeof(float);
 
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
+		if (!(active_mixes & (1u << mix_idx)))
+			continue;
+
 		struct audio_mix *mix = &audio->mixes[mix_idx];
 
 		/* do not process mixing if a specific mix is inactive */
 		if (!mix->inputs.num)
 			continue;
 
+		const bool need_unclamped = mix->unclamped_input_count > 0;
+#ifndef NO_INTRINSICS
+		const __m128 vmin = _mm_set1_ps(-1.0f);
+		const __m128 vmax = _mm_set1_ps(1.0f);
+#endif
 		for (size_t plane = 0; plane < audio->planes; plane++) {
 			float *mix_data = mix->buffer[plane];
-			float *mix_end = &mix_data[float_size];
-			/* Unclamped mix is copied directly. */
-			memcpy(mix->buffer_unclamped[plane], mix_data, bytes);
+			/* Only copy unclamped buffer when a connected input requests it. */
+			if (need_unclamped)
+				memcpy(mix->buffer_unclamped[plane], mix_data, bytes);
 
-			while (mix_data < mix_end) {
-				float val = *mix_data;
+			size_t i = 0;
+#ifndef NO_INTRINSICS
+			for (; (i + 3) < float_size; i += 4) {
+				__m128 v = _mm_loadu_ps(&mix_data[i]);
+				__m128 not_nan = _mm_cmpeq_ps(v, v);
+				v = _mm_and_ps(not_nan, v);
+				v = _mm_min_ps(vmax, _mm_max_ps(vmin, v));
+				_mm_storeu_ps(&mix_data[i], v);
+			}
+#endif
+			for (; i < float_size; i++) {
+				float val = mix_data[i];
 				val = (val == val) ? val : 0.0f;
 				val = (val > 1.0f) ? 1.0f : val;
 				val = (val < -1.0f) ? -1.0f : val;
-				*(mix_data++) = val;
+				mix_data[i] = val;
 			}
 		}
 	}
@@ -179,12 +199,13 @@ static void input_and_output(struct audio_output *audio, uint64_t audio_time, ui
 	}
 	pthread_mutex_unlock(&audio->input_mutex);
 
-	/* clear mix buffers */
+	/* clear only active mix buffers */
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
 		struct audio_mix *mix = &audio->mixes[mix_idx];
-
-		memset(mix->buffer, 0, sizeof(mix->buffer));
-
+		if (active_mixes & (1u << mix_idx)) {
+			for (size_t i = 0; i < audio->planes; i++)
+				memset(mix->buffer[i], 0, bytes);
+		}
 		for (size_t i = 0; i < audio->planes; i++)
 			data[mix_idx].data[i] = mix->buffer[i];
 	}
@@ -194,12 +215,17 @@ static void input_and_output(struct audio_output *audio, uint64_t audio_time, ui
 	if (!success)
 		return;
 
+	if (!active_mixes)
+		return;
+
 	/* clamps audio data to -1.0..1.0 */
-	clamp_audio_output(audio, bytes);
+	clamp_audio_output(audio, bytes, active_mixes);
 
 	/* output */
-	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++)
-		do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		if (active_mixes & (1u << i))
+			do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
+	}
 }
 
 static void *audio_thread(void *param)
@@ -319,8 +345,11 @@ bool audio_output_connect(audio_t *audio, size_t mi, const struct audio_convert_
 			input.conversion.samples_per_sec = audio->info.samples_per_sec;
 
 		success = audio_input_init(&input, audio);
-		if (success)
+		if (success) {
+			if (input.conversion.allow_clipping)
+				mix->unclamped_input_count++;
 			da_push_back(mix->inputs, &input);
+		}
 	}
 
 	pthread_mutex_unlock(&audio->input_mutex);
@@ -338,6 +367,8 @@ void audio_output_disconnect(audio_t *audio, size_t mix_idx, audio_output_callba
 	size_t idx = audio_get_input_idx(audio, mix_idx, callback, param);
 	if (idx != DARRAY_INVALID) {
 		struct audio_mix *mix = &audio->mixes[mix_idx];
+		if (mix->inputs.array[idx].conversion.allow_clipping && mix->unclamped_input_count > 0)
+			mix->unclamped_input_count--;
 		audio_input_free(mix->inputs.array + idx);
 		da_erase(mix->inputs, idx);
 	}

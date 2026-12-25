@@ -689,6 +689,38 @@ static void update_item_transform(struct obs_scene_item *item, bool update_tex)
 	matrix4_rotate_aa4f(&item->box_transform, &item->box_transform, 0.0f, 0.0f, 1.0f, RAD(item->rot));
 	matrix4_translate3f(&item->box_transform, &item->box_transform, position.x, position.y, 0.0f);
 
+	/* Precompute 2D axis-aligned bounding box in scene space for zero-cost off-canvas culling */
+	{
+		const float x0 = item->box_transform.t.x;
+		const float y0 = item->box_transform.t.y;
+		const float x1 = x0 + item->box_transform.x.x;
+		const float y1 = y0 + item->box_transform.x.y;
+		const float x2 = x0 + item->box_transform.y.x;
+		const float y2 = y0 + item->box_transform.y.y;
+		const float x3 = x1 + item->box_transform.y.x;
+		const float y3 = y1 + item->box_transform.y.y;
+
+		float min_x = x0 < x1 ? x0 : x1;
+		float max_x = x0 > x1 ? x0 : x1;
+		if (x2 < min_x) min_x = x2;
+		if (x2 > max_x) max_x = x2;
+		if (x3 < min_x) min_x = x3;
+		if (x3 > max_x) max_x = x3;
+
+		float min_y = y0 < y1 ? y0 : y1;
+		float max_y = y0 > y1 ? y0 : y1;
+		if (y2 < min_y) min_y = y2;
+		if (y2 > max_y) max_y = y2;
+		if (y3 < min_y) min_y = y3;
+		if (y3 > max_y) max_y = y3;
+
+		item->aabb_min.x = min_x;
+		item->aabb_min.y = min_y;
+		item->aabb_max.x = max_x;
+		item->aabb_max.y = max_y;
+		item->aabb_valid = (width > 0 && height > 0);
+	}
+
 #ifdef DEBUG_TRANSFORM
 	log_matrix(&item->draw_transform, "box_transform");
 #endif
@@ -720,7 +752,21 @@ static inline bool crop_enabled(const struct obs_sceneitem_crop *crop)
 
 static inline bool scale_filter_enabled(const struct obs_scene_item *item)
 {
-	return item->scale_filter != OBS_SCALE_DISABLE;
+	const float sx = fabsf(item->output_scale.x);
+	const float sy = fabsf(item->output_scale.y);
+	switch (item->scale_filter) {
+	case OBS_SCALE_DISABLE:
+		return false;
+	case OBS_SCALE_BILINEAR:
+		return (sx < 0.5f || sy < 0.5f);
+	case OBS_SCALE_POINT:
+		return true;
+	case OBS_SCALE_BICUBIC:
+	case OBS_SCALE_LANCZOS:
+	case OBS_SCALE_AREA:
+	default:
+		return !close_float(sx, 1.0f, EPSILON) || !close_float(sy, 1.0f, EPSILON);
+	}
 }
 
 static inline bool default_blending_enabled(const struct obs_scene_item *item)
@@ -991,17 +1037,19 @@ static void scene_video_tick(void *data, float seconds)
 {
 	struct obs_scene *scene = data;
 	struct obs_scene_item *item;
+	const bool scene_showing = scene->source && obs_source_showing(scene->source);
 
 	video_lock(scene);
 	item = scene->first_item;
 	while (item) {
-		if (item->item_render)
+		if (item->item_render) {
 			gs_texrender_reset(item->item_render);
+			if (!scene_showing || (!item->user_visible && !transition_active(item->hide_transition)))
+				gs_texrender_tick_idle(item->item_render, seconds, 3.0f);
+		}
 		item = item->next;
 	}
 	video_unlock(scene);
-
-	UNUSED_PARAMETER(seconds);
 }
 
 /* assumes video lock */
@@ -1056,6 +1104,19 @@ static inline bool scene_size_changed(obs_scene_t *scene)
 	return true;
 }
 
+static inline bool current_matrix_is_identity(void)
+{
+	static const struct matrix4 identity = {
+		{1.0f, 0.0f, 0.0f, 0.0f},
+		{0.0f, 1.0f, 0.0f, 0.0f},
+		{0.0f, 0.0f, 1.0f, 0.0f},
+		{0.0f, 0.0f, 0.0f, 1.0f},
+	};
+	struct matrix4 cur;
+	gs_matrix_get(&cur);
+	return memcmp(&cur, &identity, sizeof(cur)) == 0;
+}
+
 static void scene_video_render(void *data, gs_effect_t *effect)
 {
 	obs_scene_item_ptr_array_t remove_items;
@@ -1071,13 +1132,35 @@ static void scene_video_render(void *data, gs_effect_t *effect)
 		update_transforms_and_prune_sources(scene, &remove_items, NULL, size_changed);
 	}
 
+	const bool can_cull_canvas = !scene->is_group && scene->source && scene->source->filters.num == 0 &&
+				     current_matrix_is_identity();
+	const float scene_w = (float)scene_getwidth(scene);
+	const float scene_h = (float)scene_getheight(scene);
+
 	gs_blend_state_push();
 	gs_reset_blend_state();
 
 	item = scene->first_item;
 	while (item) {
-		if (item->user_visible || transition_active(item->hide_transition))
-			render_item(item);
+		if (item->user_visible || transition_active(item->hide_transition)) {
+			const bool transitioning = transition_active(item->show_transition) ||
+						   transition_active(item->hide_transition);
+			const bool cullable = item->aabb_valid && !transitioning && !item->is_scene && !item->is_group;
+			const bool degenerate = cullable && (fabsf(item->output_scale.x) < 1e-6f ||
+							     fabsf(item->output_scale.y) < 1e-6f ||
+							     fabsf(item->box_scale.x) < 1e-6f ||
+							     fabsf(item->box_scale.y) < 1e-6f);
+			const bool off_canvas = cullable && can_cull_canvas &&
+						(item->aabb_max.x <= 0.0f || item->aabb_min.x >= scene_w ||
+						 item->aabb_max.y <= 0.0f || item->aabb_min.y >= scene_h);
+
+			if (degenerate || off_canvas) {
+				if ((item->source->info.output_flags & OBS_SOURCE_ASYNC) != 0)
+					obs_source_prepare_async_video(item->source);
+			} else {
+				render_item(item);
+			}
+		}
 
 		item = item->next;
 	}

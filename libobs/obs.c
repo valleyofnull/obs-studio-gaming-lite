@@ -51,6 +51,9 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 	video->conversion_techs[0] = NULL;
 	video->conversion_techs[1] = NULL;
 	video->conversion_techs[2] = NULL;
+	video->conversion_tech_ptrs[0] = NULL;
+	video->conversion_tech_ptrs[1] = NULL;
+	video->conversion_tech_ptrs[2] = NULL;
 	video->conversion_width_i = 0.f;
 	video->conversion_height_i = 0.f;
 
@@ -140,6 +143,14 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 	default:
 		break;
 	}
+
+	if (obs->video.conversion_effect) {
+		for (size_t i = 0; i < NUM_CHANNELS; i++) {
+			if (video->conversion_techs[i])
+				video->conversion_tech_ptrs[i] =
+					gs_effect_get_technique(obs->video.conversion_effect, video->conversion_techs[i]);
+		}
+	}
 }
 
 static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
@@ -188,6 +199,12 @@ static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
 		}
 	}
 
+	return true;
+}
+
+static bool obs_init_raw_convert_textures(struct obs_core_video_mix *video)
+{
+	const struct video_output_info *info = video_output_get_info(video->video);
 	bool success = true;
 
 	switch (info->format) {
@@ -262,10 +279,6 @@ static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
 			if (video->convert_textures[c]) {
 				gs_texture_destroy(video->convert_textures[c]);
 				video->convert_textures[c] = NULL;
-			}
-			if (video->convert_textures_encode[c]) {
-				gs_texture_destroy(video->convert_textures_encode[c]);
-				video->convert_textures_encode[c] = NULL;
 			}
 		}
 	}
@@ -349,13 +362,8 @@ static bool obs_init_gpu_copy_surfaces(struct obs_core_video_mix *video, size_t 
 	return true;
 }
 
-static bool obs_init_textures(struct obs_core_video_mix *video)
+static enum gs_color_format obs_video_mix_color_format(const struct video_output_info *info)
 {
-	const struct video_output_info *info = video_output_get_info(video->video);
-
-	bool success = true;
-
-	enum gs_color_format format = GS_BGRA;
 	switch (info->format) {
 	case VIDEO_FORMAT_I010:
 	case VIDEO_FORMAT_P010:
@@ -364,42 +372,94 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 	case VIDEO_FORMAT_YA2L:
 	case VIDEO_FORMAT_P216:
 	case VIDEO_FORMAT_P416:
-		format = GS_RGBA16F;
-		break;
+		return GS_RGBA16F;
 	default:
-		break;
+		return GS_BGRA;
 	}
+}
 
-	for (size_t i = 0; i < NUM_TEXTURES; i++) {
+bool obs_ensure_raw_video_surfaces(struct obs_core_video_mix *video)
+{
+	if (video->raw_surfaces_initialized)
+		return true;
+
+	const struct video_output_info *info = video_output_get_info(video->video);
+	const enum gs_color_format format = obs_video_mix_color_format(info);
+	bool success = true;
+
+	if (video->gpu_conversion && !obs_init_raw_convert_textures(video))
+		success = false;
+
+	if (success) {
+		for (size_t i = 0; i < NUM_TEXTURES; i++) {
 #ifdef _WIN32
-		if (video->using_nv12_tex) {
-			video->copy_surfaces_encode[i] = gs_stagesurface_create_nv12(info->width, info->height);
-			if (!video->copy_surfaces_encode[i]) {
-				success = false;
-				break;
+			if (video->using_nv12_tex) {
+				video->copy_surfaces_encode[i] =
+					gs_stagesurface_create_nv12(info->width, info->height);
+				if (!video->copy_surfaces_encode[i]) {
+					success = false;
+					break;
+				}
+			} else if (video->using_p010_tex) {
+				video->copy_surfaces_encode[i] =
+					gs_stagesurface_create_p010(info->width, info->height);
+				if (!video->copy_surfaces_encode[i]) {
+					success = false;
+					break;
+				}
 			}
-		} else if (video->using_p010_tex) {
-			video->copy_surfaces_encode[i] = gs_stagesurface_create_p010(info->width, info->height);
-			if (!video->copy_surfaces_encode[i]) {
-				success = false;
-				break;
-			}
-		}
 #endif
 
-		if (video->gpu_conversion) {
-			if (!obs_init_gpu_copy_surfaces(video, i)) {
-				success = false;
-				break;
-			}
-		} else {
-			video->copy_surfaces[i][0] = gs_stagesurface_create(info->width, info->height, format);
-			if (!video->copy_surfaces[i][0]) {
-				success = false;
-				break;
+			if (video->gpu_conversion) {
+				if (!obs_init_gpu_copy_surfaces(video, i)) {
+					success = false;
+					break;
+				}
+			} else {
+				video->copy_surfaces[i][0] = gs_stagesurface_create(info->width, info->height, format);
+				if (!video->copy_surfaces[i][0]) {
+					success = false;
+					break;
+				}
 			}
 		}
 	}
+
+	if (success) {
+		video->raw_surfaces_initialized = true;
+	} else {
+		for (size_t i = 0; i < NUM_TEXTURES; i++) {
+			for (size_t c = 0; c < NUM_CHANNELS; c++) {
+				if (video->copy_surfaces[i][c]) {
+					gs_stagesurface_destroy(video->copy_surfaces[i][c]);
+					video->copy_surfaces[i][c] = NULL;
+				}
+			}
+#ifdef _WIN32
+			if (video->copy_surfaces_encode[i]) {
+				gs_stagesurface_destroy(video->copy_surfaces_encode[i]);
+				video->copy_surfaces_encode[i] = NULL;
+			}
+#endif
+		}
+		for (size_t c = 0; c < NUM_CHANNELS; c++) {
+			if (video->convert_textures[c]) {
+				gs_texture_destroy(video->convert_textures[c]);
+				video->convert_textures[c] = NULL;
+			}
+		}
+	}
+
+	return success;
+}
+
+static bool obs_init_textures(struct obs_core_video_mix *video)
+{
+	const struct video_output_info *info = video_output_get_info(video->video);
+	const enum gs_color_format format = obs_video_mix_color_format(info);
+	bool success = true;
+
+	video->raw_surfaces_initialized = false;
 
 	enum gs_color_space space = GS_CS_SRGB;
 	switch (info->colorspace) {
@@ -427,28 +487,17 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 	if (!video->render_texture)
 		success = false;
 
-	video->output_texture = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
-	if (!video->output_texture)
-		success = false;
+	if (info->width != video->ovi.base_width || info->height != video->ovi.base_height) {
+		video->output_texture = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
+		if (!video->output_texture)
+			success = false;
+	} else {
+		video->output_texture = NULL;
+	}
 
 	if (success) {
 		video->render_space = space;
 	} else {
-		for (size_t i = 0; i < NUM_TEXTURES; i++) {
-			for (size_t c = 0; c < NUM_CHANNELS; c++) {
-				if (video->copy_surfaces[i][c]) {
-					gs_stagesurface_destroy(video->copy_surfaces[i][c]);
-					video->copy_surfaces[i][c] = NULL;
-				}
-			}
-#ifdef _WIN32
-			if (video->copy_surfaces_encode[i]) {
-				gs_stagesurface_destroy(video->copy_surfaces_encode[i]);
-				video->copy_surfaces_encode[i] = NULL;
-			}
-#endif
-		}
-
 		if (video->render_texture) {
 			gs_texture_destroy(video->render_texture);
 			video->render_texture = NULL;
@@ -573,6 +622,38 @@ static int obs_init_graphics(struct obs_video_info *ovi)
 		success = false;
 	if (!video->point_sampler)
 		success = false;
+
+	if (video->default_effect) {
+		video->default_param_image = gs_effect_get_param_by_name(video->default_effect, "image");
+		video->default_param_multiplier = gs_effect_get_param_by_name(video->default_effect, "multiplier");
+	}
+	if (video->conversion_effect) {
+		gs_effect_t *c = video->conversion_effect;
+		video->conv_param_image = gs_effect_get_param_by_name(c, "image");
+		video->conv_param_image1 = gs_effect_get_param_by_name(c, "image1");
+		video->conv_param_image2 = gs_effect_get_param_by_name(c, "image2");
+		video->conv_param_image3 = gs_effect_get_param_by_name(c, "image3");
+		video->conv_param_width = gs_effect_get_param_by_name(c, "width");
+		video->conv_param_height = gs_effect_get_param_by_name(c, "height");
+		video->conv_param_width_i = gs_effect_get_param_by_name(c, "width_i");
+		video->conv_param_height_i = gs_effect_get_param_by_name(c, "height_i");
+		video->conv_param_width_d2 = gs_effect_get_param_by_name(c, "width_d2");
+		video->conv_param_height_d2 = gs_effect_get_param_by_name(c, "height_d2");
+		video->conv_param_width_x2_i = gs_effect_get_param_by_name(c, "width_x2_i");
+		video->conv_param_height_x2_i = gs_effect_get_param_by_name(c, "height_x2_i");
+		video->conv_param_color_vec0 = gs_effect_get_param_by_name(c, "color_vec0");
+		video->conv_param_color_vec1 = gs_effect_get_param_by_name(c, "color_vec1");
+		video->conv_param_color_vec2 = gs_effect_get_param_by_name(c, "color_vec2");
+		video->conv_param_color_range_min = gs_effect_get_param_by_name(c, "color_range_min");
+		video->conv_param_color_range_max = gs_effect_get_param_by_name(c, "color_range_max");
+		video->conv_param_sdr_white_nits_over_maximum =
+			gs_effect_get_param_by_name(c, "sdr_white_nits_over_maximum");
+		video->conv_param_maximum_over_sdr_white_nits =
+			gs_effect_get_param_by_name(c, "maximum_over_sdr_white_nits");
+		video->conv_param_hlg_exponent = gs_effect_get_param_by_name(c, "hlg_exponent");
+		video->conv_param_hdr_lw = gs_effect_get_param_by_name(c, "hdr_lw");
+		video->conv_param_hdr_lmax = gs_effect_get_param_by_name(c, "hdr_lmax");
+	}
 
 	gs_leave_context();
 	profile_end(shader_comp_name);
@@ -788,6 +869,7 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 	gs_texture_destroy(video->output_texture);
 	video->render_texture = NULL;
 	video->output_texture = NULL;
+	video->raw_surfaces_initialized = false;
 
 	gs_leave_context();
 }
@@ -863,6 +945,31 @@ static void obs_free_graphics(void)
 		gs_effect_destroy(video->area_effect);
 		gs_effect_destroy(video->bilinear_lowres_effect);
 		video->default_effect = NULL;
+		video->conversion_effect = NULL;
+		video->default_param_image = NULL;
+		video->default_param_multiplier = NULL;
+		video->conv_param_image = NULL;
+		video->conv_param_image1 = NULL;
+		video->conv_param_image2 = NULL;
+		video->conv_param_image3 = NULL;
+		video->conv_param_width = NULL;
+		video->conv_param_height = NULL;
+		video->conv_param_width_i = NULL;
+		video->conv_param_height_i = NULL;
+		video->conv_param_width_d2 = NULL;
+		video->conv_param_height_d2 = NULL;
+		video->conv_param_width_x2_i = NULL;
+		video->conv_param_height_x2_i = NULL;
+		video->conv_param_color_vec0 = NULL;
+		video->conv_param_color_vec1 = NULL;
+		video->conv_param_color_vec2 = NULL;
+		video->conv_param_color_range_min = NULL;
+		video->conv_param_color_range_max = NULL;
+		video->conv_param_sdr_white_nits_over_maximum = NULL;
+		video->conv_param_maximum_over_sdr_white_nits = NULL;
+		video->conv_param_hlg_exponent = NULL;
+		video->conv_param_hdr_lw = NULL;
+		video->conv_param_hdr_lmax = NULL;
 
 		gs_leave_context();
 
@@ -1177,6 +1284,8 @@ static inline bool obs_init_hotkeys(void)
 
 	if (os_event_init(&hotkeys->stop_event, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail;
+	if (os_event_init(&hotkeys->wake_event, OS_EVENT_TYPE_AUTO) != 0)
+		goto fail;
 	if (pthread_create(&hotkeys->hotkey_thread, NULL, obs_hotkey_thread, NULL))
 		goto fail;
 
@@ -1196,11 +1305,16 @@ static inline void stop_hotkeys(void)
 
 	if (hotkeys->hotkey_thread_initialized) {
 		os_event_signal(hotkeys->stop_event);
+		if (hotkeys->wake_event)
+			os_event_signal(hotkeys->wake_event);
 		pthread_join(hotkeys->hotkey_thread, &thread_ret);
 		hotkeys->hotkey_thread_initialized = false;
 	}
 
 	os_event_destroy(hotkeys->stop_event);
+	hotkeys->stop_event = NULL;
+	os_event_destroy(hotkeys->wake_event);
+	hotkeys->wake_event = NULL;
 	obs_hotkeys_free();
 }
 
@@ -2239,9 +2353,11 @@ static void obs_render_canvas_texture_internal(obs_canvas_t *canvas, enum gs_ble
 
 	tex = video->render_texture;
 	effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	param = gs_effect_get_param_by_name(effect, "image");
+	param = obs->video.default_param_image ? obs->video.default_param_image
+					       : gs_effect_get_param_by_name(effect, "image");
 	gs_effect_set_texture_srgb(param, tex);
-	param = gs_effect_get_param_by_name(effect, "multiplier");
+	param = obs->video.default_param_multiplier ? obs->video.default_param_multiplier
+						    : gs_effect_get_param_by_name(effect, "multiplier");
 	gs_effect_set_float(param, multiplier);
 
 	gs_blend_state_push();

@@ -78,6 +78,8 @@ obs_display_t *obs_display_create(const struct gs_init_data *graphics_data, uint
 		obs->data.first_display = display;
 		if (display->next)
 			display->next->prev_next = &display->next;
+		if (display->enabled)
+			os_atomic_inc_long(&obs->data.enabled_displays);
 		pthread_mutex_unlock(&obs->data.displays_mutex);
 	}
 
@@ -102,10 +104,17 @@ void obs_display_destroy(obs_display_t *display)
 {
 	if (display) {
 		pthread_mutex_lock(&obs->data.displays_mutex);
-		if (display->prev_next)
+		if (display->prev_next) {
+			if (display->enabled) {
+				display->enabled = false;
+				os_atomic_dec_long(&obs->data.enabled_displays);
+			}
 			*display->prev_next = display->next;
+		}
 		if (display->next)
 			display->next->prev_next = display->prev_next;
+		display->prev_next = NULL;
+		display->next = NULL;
 		pthread_mutex_unlock(&obs->data.displays_mutex);
 
 		obs_enter_graphics();
@@ -280,8 +289,20 @@ void render_display(struct obs_display *display)
 
 void obs_display_set_enabled(obs_display_t *display, bool enable)
 {
-	if (display)
+	if (!display)
+		return;
+
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	if (display->enabled != enable) {
 		display->enabled = enable;
+		if (display->prev_next) {
+			if (enable)
+				os_atomic_inc_long(&obs->data.enabled_displays);
+			else
+				os_atomic_dec_long(&obs->data.enabled_displays);
+		}
+	}
+	pthread_mutex_unlock(&obs->data.displays_mutex);
 }
 
 bool obs_display_enabled(obs_display_t *display)

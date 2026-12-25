@@ -25,6 +25,7 @@
 #include "util/threading.h"
 #include "util/platform.h"
 #include "util/util_uint64.h"
+#include "util/sse-intrin.h"
 #include "callback/calldata.h"
 #include "graphics/matrix3.h"
 #include "graphics/vec3.h"
@@ -1377,7 +1378,32 @@ void process_media_actions(obs_source_t *source)
 	}
 }
 
-static void async_tick(obs_source_t *source)
+static void clean_cache(obs_source_t *source);
+
+static void free_async_gpu_resources(obs_source_t *source)
+{
+	for (size_t i = 0; i < MAX_AV_PLANES; i++) {
+		if (source->async_textures[i]) {
+			gs_texture_destroy(source->async_textures[i]);
+			source->async_textures[i] = NULL;
+		}
+		if (source->async_prev_textures[i]) {
+			gs_texture_destroy(source->async_prev_textures[i]);
+			source->async_prev_textures[i] = NULL;
+		}
+	}
+	if (source->async_texrender)
+		gs_texrender_release_buffers(source->async_texrender);
+	if (source->async_prev_texrender)
+		gs_texrender_release_buffers(source->async_prev_texrender);
+
+	source->async_width = 0;
+	source->async_height = 0;
+	source->async_format = VIDEO_FORMAT_NONE;
+	source->async_idle_sec = 0.0f;
+}
+
+static void async_tick(obs_source_t *source, float seconds)
 {
 	uint64_t sys_time = obs->video.video_time;
 
@@ -1400,10 +1426,33 @@ static void async_tick(obs_source_t *source)
 		filter_frame(source, &source->prev_async_frame);
 	filter_frame(source, &source->cur_async_frame);
 
-	if (source->cur_async_frame)
+	if (source->cur_async_frame) {
 		source->async_update_texture = set_async_texture_size(source, source->cur_async_frame);
+		source->async_idle_sec = 0.0f;
+	}
+
+	const bool release_gpu = !source->async_active && !source->async_preload_frame &&
+				 (source->async_textures[0] || source->async_prev_textures[0]);
+	if (release_gpu) {
+		source->async_idle_sec += seconds;
+	} else {
+		source->async_idle_sec = 0.0f;
+	}
+	const bool do_free_gpu = release_gpu && source->async_idle_sec >= 2.0f;
+
+	if (!source->async_active || !source->showing)
+		clean_cache(source);
 
 	pthread_mutex_unlock(&source->async_mutex);
+
+	if (do_free_gpu) {
+		obs_enter_graphics();
+		pthread_mutex_lock(&source->async_mutex);
+		if (!source->async_active && !source->async_preload_frame)
+			free_async_gpu_resources(source);
+		pthread_mutex_unlock(&source->async_mutex);
+		obs_leave_graphics();
+	}
 }
 
 void obs_source_video_tick(obs_source_t *source, float seconds)
@@ -1417,7 +1466,7 @@ void obs_source_video_tick(obs_source_t *source, float seconds)
 		obs_transition_tick(source, seconds);
 
 	if ((source->info.output_flags & OBS_SOURCE_ASYNC) != 0)
-		async_tick(source);
+		async_tick(source, seconds);
 
 	if ((source->info.output_flags & OBS_SOURCE_CONTROLLABLE_MEDIA) != 0)
 		process_media_actions(source);
@@ -1425,9 +1474,21 @@ void obs_source_video_tick(obs_source_t *source, float seconds)
 	if (os_atomic_load_long(&source->defer_update_count) > 0)
 		obs_source_deferred_update(source);
 
-	/* reset the filter render texture information once every frame */
-	if (source->filter_texrender)
+	/* reset and release idle filter/color-space/transition render targets */
+	if (source->filter_texrender) {
 		gs_texrender_reset(source->filter_texrender);
+		gs_texrender_tick_idle(source->filter_texrender, seconds, 3.0f);
+	}
+	if (source->color_space_texrender) {
+		gs_texrender_reset(source->color_space_texrender);
+		gs_texrender_tick_idle(source->color_space_texrender, seconds, 3.0f);
+	}
+	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION && !source->transitioning_video) {
+		for (size_t i = 0; i < 2; i++) {
+			if (source->transition_texrender[i])
+				gs_texrender_tick_idle(source->transition_texrender[i], seconds, 2.0f);
+		}
+	}
 
 	/* call show/hide if the reference changed */
 	now_showing = !!source->show_refs;
@@ -2587,6 +2648,24 @@ static void obs_source_update_async_video(obs_source_t *source)
 			source->async_last_rendered_ts = frame->timestamp;
 			obs_source_release_frame(source, frame);
 		}
+	}
+}
+
+void obs_source_prepare_async_video(obs_source_t *source)
+{
+	if (!source || source->async_rendered)
+		return;
+
+	source->async_rendered = true;
+
+	struct obs_source_frame *frame = obs_source_get_frame(source);
+	if (frame) {
+		if (!source->async_decoupled || !source->async_unbuffered) {
+			source->timing_adjust = obs->video.video_time - frame->timestamp;
+			source->timing_set = true;
+		}
+		source->async_last_rendered_ts = frame->timestamp;
+		obs_source_release_frame(source, frame);
 	}
 }
 
@@ -3964,9 +4043,20 @@ static inline void reset_resampler(obs_source_t *source, const struct obs_source
 	audio_resampler_destroy(source->resampler);
 	source->resampler = NULL;
 	source->resample_offset = 0;
+	source->fast_deinterleave_f32 = false;
 
 	if (source->sample_info.samples_per_sec == obs_info->samples_per_sec &&
 	    source->sample_info.format == obs_info->format && source->sample_info.speakers == obs_info->speakers) {
+		source->audio_failed = false;
+		return;
+	}
+
+	/* Direct SIMD deinterleave fast-path for Windows WASAPI (48kHz interleaved float -> planar float):
+	 * eliminates FFmpeg SwrContext overhead and double memcpy on every 10ms audio packet. */
+	if (source->sample_info.samples_per_sec == obs_info->samples_per_sec &&
+	    source->sample_info.speakers == obs_info->speakers && obs_info->format == AUDIO_FORMAT_FLOAT_PLANAR &&
+	    source->sample_info.format == AUDIO_FORMAT_FLOAT) {
+		source->fast_deinterleave_f32 = true;
 		source->audio_failed = false;
 		return;
 	}
@@ -3976,6 +4066,55 @@ static inline void reset_resampler(obs_source_t *source, const struct obs_source
 	source->audio_failed = source->resampler == NULL;
 	if (source->resampler == NULL)
 		blog(LOG_ERROR, "creation of resampler failed");
+}
+
+static void deinterleave_float_audio_data(obs_source_t *source, const uint8_t *const data[], uint32_t frames,
+					  uint64_t ts)
+{
+	size_t channels = audio_output_get_planes(obs->audio.audio);
+	size_t size = (size_t)frames * sizeof(float);
+	bool resize = source->audio_storage_size < size;
+
+	source->audio_data.frames = frames;
+	source->audio_data.timestamp = ts;
+
+	for (size_t i = 0; i < channels; i++) {
+		if (resize) {
+			bfree(source->audio_data.data[i]);
+			source->audio_data.data[i] = bmalloc(size);
+		}
+	}
+	if (resize)
+		source->audio_storage_size = size;
+
+	const float *src = (const float *)data[0];
+	if (channels == 1) {
+		memcpy(source->audio_data.data[0], src, size);
+	} else if (channels == 2) {
+		float *dst_l = (float *)source->audio_data.data[0];
+		float *dst_r = (float *)source->audio_data.data[1];
+		uint32_t f = 0;
+#ifndef NO_INTRINSICS
+		for (; (f + 3) < frames; f += 4) {
+			__m128 v0 = _mm_loadu_ps(src + f * 2);
+			__m128 v1 = _mm_loadu_ps(src + f * 2 + 4);
+			__m128 l = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
+			__m128 r = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
+			_mm_storeu_ps(dst_l + f, l);
+			_mm_storeu_ps(dst_r + f, r);
+		}
+#endif
+		for (; f < frames; f++) {
+			dst_l[f] = src[f * 2];
+			dst_r[f] = src[f * 2 + 1];
+		}
+	} else {
+		for (uint32_t f = 0; f < frames; f++) {
+			const float *frame_src = src + (size_t)f * channels;
+			for (size_t c = 0; c < channels; c++)
+				((float *)source->audio_data.data[c])[f] = frame_src[c];
+		}
+	}
 }
 
 static void copy_audio_data(obs_source_t *source, const uint8_t *const data[], uint32_t frames, uint64_t ts)
@@ -4002,7 +4141,6 @@ static void copy_audio_data(obs_source_t *source, const uint8_t *const data[], u
 		source->audio_storage_size = size;
 }
 
-/* TODO: SSE optimization */
 static void downmix_to_mono_planar(struct obs_source *source, uint32_t frames)
 {
 	size_t channels = audio_output_get_channels(obs->audio.audio);
@@ -4010,16 +4148,33 @@ static void downmix_to_mono_planar(struct obs_source *source, uint32_t frames)
 	float **data = (float **)source->audio_data.data;
 
 	for (size_t channel = 1; channel < channels; channel++) {
-		for (uint32_t frame = 0; frame < frames; frame++)
+		uint32_t frame = 0;
+#ifndef NO_INTRINSICS
+		for (; (frame + 3) < frames; frame += 4) {
+			__m128 a = _mm_loadu_ps(&data[0][frame]);
+			__m128 b = _mm_loadu_ps(&data[channel][frame]);
+			_mm_storeu_ps(&data[0][frame], _mm_add_ps(a, b));
+		}
+#endif
+		for (; frame < frames; frame++)
 			data[0][frame] += data[channel][frame];
 	}
 
-	for (uint32_t frame = 0; frame < frames; frame++)
-		data[0][frame] *= channels_i;
+	{
+		uint32_t frame = 0;
+#ifndef NO_INTRINSICS
+		__m128 scale = _mm_set1_ps(channels_i);
+		for (; (frame + 3) < frames; frame += 4) {
+			__m128 a = _mm_loadu_ps(&data[0][frame]);
+			_mm_storeu_ps(&data[0][frame], _mm_mul_ps(a, scale));
+		}
+#endif
+		for (; frame < frames; frame++)
+			data[0][frame] *= channels_i;
+	}
 
 	for (size_t channel = 1; channel < channels; channel++) {
-		for (uint32_t frame = 0; frame < frames; frame++)
-			data[channel][frame] = data[0][frame];
+		memcpy(data[channel], data[0], (size_t)frames * sizeof(float));
 	}
 }
 
@@ -4027,28 +4182,38 @@ static void process_audio_balancing(struct obs_source *source, uint32_t frames, 
 				    enum obs_balance_type type)
 {
 	float **data = (float **)source->audio_data.data;
+	float gain_l = 1.0f;
+	float gain_r = 1.0f;
 
 	switch (type) {
 	case OBS_BALANCE_TYPE_SINE_LAW:
-		for (uint32_t frame = 0; frame < frames; frame++) {
-			data[0][frame] = data[0][frame] * sinf((1.0f - balance) * (M_PI / 2.0f));
-			data[1][frame] = data[1][frame] * sinf(balance * (M_PI / 2.0f));
-		}
+		gain_l = sinf((1.0f - balance) * (float)(M_PI / 2.0));
+		gain_r = sinf(balance * (float)(M_PI / 2.0));
 		break;
 	case OBS_BALANCE_TYPE_SQUARE_LAW:
-		for (uint32_t frame = 0; frame < frames; frame++) {
-			data[0][frame] = data[0][frame] * sqrtf(1.0f - balance);
-			data[1][frame] = data[1][frame] * sqrtf(balance);
-		}
+		gain_l = sqrtf(1.0f - balance);
+		gain_r = sqrtf(balance);
 		break;
 	case OBS_BALANCE_TYPE_LINEAR:
-		for (uint32_t frame = 0; frame < frames; frame++) {
-			data[0][frame] = data[0][frame] * (1.0f - balance);
-			data[1][frame] = data[1][frame] * balance;
-		}
+		gain_l = 1.0f - balance;
+		gain_r = balance;
 		break;
 	default:
-		break;
+		return;
+	}
+
+	uint32_t frame = 0;
+#ifndef NO_INTRINSICS
+	__m128 vl = _mm_set1_ps(gain_l);
+	__m128 vr = _mm_set1_ps(gain_r);
+	for (; (frame + 3) < frames; frame += 4) {
+		_mm_storeu_ps(&data[0][frame], _mm_mul_ps(_mm_loadu_ps(&data[0][frame]), vl));
+		_mm_storeu_ps(&data[1][frame], _mm_mul_ps(_mm_loadu_ps(&data[1][frame]), vr));
+	}
+#endif
+	for (; frame < frames; frame++) {
+		data[0][frame] *= gain_l;
+		data[1][frame] *= gain_r;
 	}
 }
 
@@ -4065,7 +4230,9 @@ static void process_audio(obs_source_t *source, const struct obs_source_audio *a
 	if (source->audio_failed)
 		return;
 
-	if (source->resampler) {
+	if (source->fast_deinterleave_f32) {
+		deinterleave_float_audio_data(source, audio->data, audio->frames, audio->timestamp);
+	} else if (source->resampler) {
 		uint8_t *output[MAX_AV_PLANES];
 
 		memset(output, 0, sizeof(output));
@@ -5277,11 +5444,17 @@ static float get_source_volume(obs_source_t *source, uint64_t os_time)
 
 static inline void multiply_output_audio(obs_source_t *source, size_t mix, size_t channels, float vol)
 {
-	register float *out = source->audio_output_buf[mix][0];
-	register float *end = out + AUDIO_OUTPUT_FRAMES * channels;
-
-	while (out < end)
-		*(out++) *= vol;
+	float *out = source->audio_output_buf[mix][0];
+	size_t total = AUDIO_OUTPUT_FRAMES * channels;
+	size_t i = 0;
+#ifndef NO_INTRINSICS
+	__m128 vvol = _mm_set1_ps(vol);
+	for (; (i + 3) < total; i += 4) {
+		_mm_storeu_ps(&out[i], _mm_mul_ps(_mm_loadu_ps(&out[i]), vvol));
+	}
+#endif
+	for (; i < total; i++)
+		out[i] *= vol;
 }
 
 static inline void multiply_vol_data(obs_source_t *source, size_t mix, size_t channels, float *vol_data)
@@ -5386,8 +5559,18 @@ static void apply_audio_volume(obs_source_t *source, uint32_t mixers, size_t cha
 		return;
 
 	if (vol == 0.0f || mixers == 0) {
-		memset(source->audio_output_buf[0][0], 0,
-		       AUDIO_OUTPUT_FRAMES * sizeof(float) * MAX_AUDIO_CHANNELS * MAX_AUDIO_MIXES);
+		source->audio_rendered_mixes = 0;
+		const uint32_t all_mixes_mask = (1u << MAX_AUDIO_MIXES) - 1u;
+		if (source->audio_buf_zeroed_mask != all_mixes_mask) {
+			for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+				uint32_t bit = 1u << mix;
+				if (!(source->audio_buf_zeroed_mask & bit)) {
+					memset(source->audio_output_buf[mix][0], 0,
+					       AUDIO_OUTPUT_FRAMES * sizeof(float) * channels);
+					source->audio_buf_zeroed_mask |= bit;
+				}
+			}
+		}
 		return;
 	}
 
@@ -5417,6 +5600,8 @@ static void custom_audio_render(obs_source_t *source, uint32_t mixers, size_t ch
 	success = source->info.audio_render(source->context.data, &ts, &audio_data, mixers, channels, sample_rate);
 	source->audio_ts = success ? ts : 0;
 	source->audio_pending = !success;
+	source->audio_rendered_mixes = success ? (source->audio_mixers & mixers) : 0;
+	source->audio_buf_zeroed_mask &= ~source->audio_rendered_mixes;
 
 	if (!success || !source->audio_ts || !mixers)
 		return;
@@ -5427,8 +5612,9 @@ static void custom_audio_render(obs_source_t *source, uint32_t mixers, size_t ch
 		if ((mixers & mix_bit) == 0)
 			continue;
 
-		if ((source->audio_mixers & mix_bit) == 0) {
+		if ((source->audio_mixers & mix_bit) == 0 && !(source->audio_buf_zeroed_mask & mix_bit)) {
 			memset(source->audio_output_buf[mix][0], 0, sizeof(float) * AUDIO_OUTPUT_FRAMES * channels);
+			source->audio_buf_zeroed_mask |= mix_bit;
 		}
 	}
 
@@ -5469,12 +5655,32 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 					     size_t size)
 {
 	bool audio_submix = !!(source->info.output_flags & OBS_SOURCE_SUBMIX);
+	uint32_t target_mixes = audio_submix ? 1u : (mixers & source->audio_mixers);
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
 
 	if (source->audio_input_buf[0].size < size) {
 		source->audio_pending = true;
+		source->audio_rendered_mixes = 0;
 		pthread_mutex_unlock(&source->audio_buf_mutex);
+		return;
+	}
+
+	/* Fast-path when no active mix targets this source */
+	if (target_mixes == 0) {
+		pthread_mutex_unlock(&source->audio_buf_mutex);
+		source->audio_rendered_mixes = 0;
+		const uint32_t all_mixes_mask = (1u << MAX_AUDIO_MIXES) - 1u;
+		if (source->audio_buf_zeroed_mask != all_mixes_mask) {
+			for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+				uint32_t bit = 1u << mix;
+				if (!(source->audio_buf_zeroed_mask & bit)) {
+					memset(source->audio_output_buf[mix][0], 0, size * channels);
+					source->audio_buf_zeroed_mask |= bit;
+				}
+			}
+		}
+		source->audio_pending = false;
 		return;
 	}
 
@@ -5483,24 +5689,30 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
 
+	source->audio_rendered_mixes = target_mixes;
+	source->audio_buf_zeroed_mask &= ~1u;
+
 	for (size_t mix = 1; mix < MAX_AUDIO_MIXES; mix++) {
-		uint32_t mix_and_val = (1 << mix);
+		uint32_t mix_and_val = (1u << mix);
 
 		if (audio_submix) {
 			if (mix > 1)
 				break;
-
 			mixers = 1;
 			mix_and_val = 1;
 		}
 
 		if ((source->audio_mixers & mix_and_val) == 0 || (mixers & mix_and_val) == 0) {
-			memset(source->audio_output_buf[mix][0], 0, size * channels);
+			if (!(source->audio_buf_zeroed_mask & (1u << mix))) {
+				memset(source->audio_output_buf[mix][0], 0, size * channels);
+				source->audio_buf_zeroed_mask |= (1u << mix);
+			}
 			continue;
 		}
 
 		for (size_t ch = 0; ch < channels; ch++)
 			memcpy(source->audio_output_buf[mix][ch], source->audio_output_buf[0][ch], size);
+		source->audio_buf_zeroed_mask &= ~(1u << mix);
 	}
 
 	if (audio_submix) {
@@ -5508,8 +5720,12 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 		return;
 	}
 
-	if ((source->audio_mixers & 1) == 0 || (mixers & 1) == 0)
-		memset(source->audio_output_buf[0][0], 0, size * channels);
+	if ((source->audio_mixers & 1) == 0 || (mixers & 1) == 0) {
+		if (!(source->audio_buf_zeroed_mask & 1u)) {
+			memset(source->audio_output_buf[0][0], 0, size * channels);
+			source->audio_buf_zeroed_mask |= 1u;
+		}
+	}
 
 	apply_audio_volume(source, mixers, channels, sample_rate);
 	source->audio_pending = false;

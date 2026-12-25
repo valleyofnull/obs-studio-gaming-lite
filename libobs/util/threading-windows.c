@@ -165,49 +165,59 @@ struct vs_threadname_info {
 
 #define THREADNAME_INFO_SIZE (sizeof(struct vs_threadname_info) / sizeof(ULONG_PTR))
 
+typedef HRESULT(WINAPI *set_thread_description_t)(HANDLE, PCWSTR);
+
+static INIT_ONCE set_thread_desc_once = INIT_ONCE_STATIC_INIT;
+static set_thread_description_t p_set_thread_description = NULL;
+
+static BOOL CALLBACK init_set_thread_description(PINIT_ONCE init_once, PVOID param, PVOID *context)
+{
+	UNUSED_PARAMETER(init_once);
+	UNUSED_PARAMETER(param);
+	UNUSED_PARAMETER(context);
+
+	const HMODULE hModule = GetModuleHandleW(L"KernelBase.dll");
+	if (hModule)
+		p_set_thread_description = (set_thread_description_t)GetProcAddress(hModule, "SetThreadDescription");
+	return TRUE;
+}
+
 void os_set_thread_name(const char *name)
 {
 #ifdef __MINGW32__
 	UNUSED_PARAMETER(name);
 #else
-	struct vs_threadname_info info;
-	info.type = 0x1000;
-	info.name = name;
-	info.thread_id = GetCurrentThreadId();
-	info.flags = 0;
+	if (IsDebuggerPresent()) {
+		struct vs_threadname_info info;
+		info.type = 0x1000;
+		info.name = name;
+		info.thread_id = GetCurrentThreadId();
+		info.flags = 0;
 
 #ifdef NO_SEH_MINGW
-	__try1(EXCEPTION_EXECUTE_HANDLER)
-	{
+		__try1(EXCEPTION_EXECUTE_HANDLER)
+		{
 #else
-	__try {
+		__try {
 #endif
-		RaiseException(VC_EXCEPTION, 0, THREADNAME_INFO_SIZE, (ULONG_PTR *)&info);
+			RaiseException(VC_EXCEPTION, 0, THREADNAME_INFO_SIZE, (ULONG_PTR *)&info);
 #ifdef NO_SEH_MINGW
-	}
-	__except1
-	{
+		}
+		__except1
+		{
 #else
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
 #endif
+		}
 	}
 #endif
 
-	const HMODULE hModule = LoadLibrary(L"KernelBase.dll");
-	if (hModule) {
-		typedef HRESULT(WINAPI * set_thread_description_t)(HANDLE, PCWSTR);
-
-		const set_thread_description_t std =
-			(set_thread_description_t)GetProcAddress(hModule, "SetThreadDescription");
-		if (std) {
-			wchar_t *wname;
-			os_utf8_to_wcs_ptr(name, 0, &wname);
-
-			std(GetCurrentThread(), wname);
-
+	InitOnceExecuteOnce(&set_thread_desc_once, init_set_thread_description, NULL, NULL);
+	if (p_set_thread_description) {
+		wchar_t *wname = NULL;
+		if (os_utf8_to_wcs_ptr(name, 0, &wname) > 0 && wname) {
+			p_set_thread_description(GetCurrentThread(), wname);
 			bfree(wname);
 		}
-
-		FreeLibrary(hModule);
 	}
 }

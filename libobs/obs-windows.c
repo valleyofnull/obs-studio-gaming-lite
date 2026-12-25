@@ -354,6 +354,7 @@ void log_system_info(void)
 
 struct obs_hotkeys_platform {
 	int vk_codes[OBS_KEY_LAST_VALUE];
+	int8_t *vk_cache;
 };
 
 static int get_virtual_key(obs_key_t key)
@@ -971,8 +972,23 @@ void obs_hotkeys_platform_free(struct obs_core_hotkeys *hotkeys)
 	hotkeys->platform_context = NULL;
 }
 
-static bool vk_down(DWORD vk)
+void obs_hotkeys_platform_set_vk_cache(obs_hotkeys_platform_t *context, int8_t *vk_cache)
 {
+	if (context)
+		context->vk_cache = vk_cache;
+}
+
+static bool vk_down(obs_hotkeys_platform_t *context, DWORD vk)
+{
+	if (context && context->vk_cache && vk < 256) {
+		int8_t cached = context->vk_cache[vk];
+		if (cached >= 0)
+			return cached != 0;
+		bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+		context->vk_cache[vk] = down ? 1 : 0;
+		return down;
+	}
+
 	short state = GetAsyncKeyState(vk);
 	bool down = (state & 0x8000) != 0;
 
@@ -982,11 +998,10 @@ static bool vk_down(DWORD vk)
 bool obs_hotkeys_platform_is_pressed(obs_hotkeys_platform_t *context, obs_key_t key)
 {
 	if (key == OBS_KEY_META) {
-		return vk_down(VK_LWIN) || vk_down(VK_RWIN);
+		return vk_down(context, VK_LWIN) || vk_down(context, VK_RWIN);
 	}
 
-	UNUSED_PARAMETER(context);
-	return vk_down(obs_key_to_virtual_key(key));
+	return vk_down(context, obs_key_to_virtual_key(key));
 }
 
 void obs_key_to_str(obs_key_t key, struct dstr *str)

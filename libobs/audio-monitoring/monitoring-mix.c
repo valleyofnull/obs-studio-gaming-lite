@@ -67,12 +67,19 @@ struct monitoring_mix_data {
 
 	pthread_mutex_t sources_mutex;
 	pthread_mutex_t outputs_mutex;
+	pthread_mutex_t thread_mutex;
 
 	pthread_t mix_thread;
+	bool thread_started;
+	os_event_t *active_event;
+	volatile long active_sources;
+	volatile long active_outputs;
 	volatile bool shutting_down;
 
 	float mix_buffer[MAX_AUDIO_CHANNELS][kMonitoringMixPeriodFrames];
 };
+
+static inline void monitoring_mix_maybe_wake(struct monitoring_mix_data *mix_data);
 
 static bool monitoring_mix_process_audio_delay(struct monitoring_mix_data *mix_data,
 					       struct monitoring_mix_source *mix_source,
@@ -180,11 +187,25 @@ static void *mix_sources_thread(void *param)
 {
 	struct monitoring_mix_data *mix_data = param;
 	uint64_t elapsed_frames = 0;
-	const uint64_t start_time = os_gettime_ns();
+	uint64_t start_time = os_gettime_ns();
 
 	os_set_thread_name("audio-monitoring: mix thread");
 
 	while (!os_atomic_load_bool(&mix_data->shutting_down)) {
+		if (os_atomic_load_long(&mix_data->active_sources) <= 0 ||
+		    os_atomic_load_long(&mix_data->active_outputs) <= 0) {
+			os_event_reset(mix_data->active_event);
+			if (os_atomic_load_bool(&mix_data->shutting_down))
+				break;
+			if (os_atomic_load_long(&mix_data->active_sources) <= 0 ||
+			    os_atomic_load_long(&mix_data->active_outputs) <= 0) {
+				os_event_wait(mix_data->active_event);
+				start_time = os_gettime_ns();
+				elapsed_frames = 0;
+				continue;
+			}
+		}
+
 		elapsed_frames += mix_data->block_size;
 		const uint64_t deadline = start_time + audio_frames_to_ns(mix_data->sample_rate, elapsed_frames);
 		os_sleepto_ns_fast(deadline);
@@ -198,6 +219,25 @@ static void *mix_sources_thread(void *param)
 	}
 
 	return NULL;
+}
+
+static inline void monitoring_mix_maybe_wake(struct monitoring_mix_data *mix_data)
+{
+	if (os_atomic_load_bool(&mix_data->shutting_down))
+		return;
+	if (os_atomic_load_long(&mix_data->active_sources) <= 0 ||
+	    os_atomic_load_long(&mix_data->active_outputs) <= 0)
+		return;
+
+	pthread_mutex_lock(&mix_data->thread_mutex);
+	if (!mix_data->thread_started && !os_atomic_load_bool(&mix_data->shutting_down)) {
+		if (pthread_create(&mix_data->mix_thread, NULL, mix_sources_thread, mix_data) == 0) {
+			mix_data->thread_started = true;
+		}
+	}
+	pthread_mutex_unlock(&mix_data->thread_mutex);
+
+	os_event_signal(mix_data->active_event);
 }
 
 struct monitoring_mix_data *monitoring_mix_create(uint32_t sample_rate, uint32_t channels)
@@ -219,6 +259,7 @@ struct monitoring_mix_data *monitoring_mix_create(uint32_t sample_rate, uint32_t
 
 	pthread_mutex_init_value(&mix_data->sources_mutex);
 	pthread_mutex_init_value(&mix_data->outputs_mutex);
+	pthread_mutex_init_value(&mix_data->thread_mutex);
 
 	if (pthread_mutex_init(&mix_data->sources_mutex, NULL) != 0) {
 		goto fail_sources_mutex;
@@ -228,13 +269,20 @@ struct monitoring_mix_data *monitoring_mix_create(uint32_t sample_rate, uint32_t
 		goto fail_outputs_mutex;
 	}
 
-	if (pthread_create(&mix_data->mix_thread, NULL, mix_sources_thread, mix_data) != 0) {
-		goto fail;
+	if (pthread_mutex_init(&mix_data->thread_mutex, NULL) != 0) {
+		goto fail_thread_mutex;
+	}
+
+	if (os_event_init(&mix_data->active_event, OS_EVENT_TYPE_MANUAL) != 0) {
+		goto fail_event;
 	}
 
 	return mix_data;
 
-fail:
+fail_event:
+	pthread_mutex_destroy(&mix_data->thread_mutex);
+
+fail_thread_mutex:
 	pthread_mutex_destroy(&mix_data->outputs_mutex);
 
 fail_outputs_mutex:
@@ -415,10 +463,12 @@ struct monitoring_mix_source *monitoring_mix_add_source(obs_source_t *source)
 		return existing;
 	}
 	da_push_back(mix_data->sources, &mix_source);
+	os_atomic_set_long(&mix_data->active_sources, (long)mix_data->sources.num);
 	source->monitoring_mix_source = mix_source;
 	obs_source_add_audio_capture_callback(source, on_mix_source_play, mix_source);
 	pthread_mutex_unlock(&mix_data->sources_mutex);
 
+	monitoring_mix_maybe_wake(mix_data);
 	return mix_source;
 
 fail:
@@ -453,6 +503,7 @@ static void monitoring_mix_remove_source_internal(struct monitoring_mix_data *mi
 	da_free(mix_source->delay_audio);
 
 	da_erase(mix_data->sources, idx);
+	os_atomic_set_long(&mix_data->active_sources, (long)mix_data->sources.num);
 
 	if (mix_source->source->monitoring_mix_source == mix_source) {
 		mix_source->source->monitoring_mix_source = NULL;
@@ -483,10 +534,20 @@ void monitoring_mix_destroy(struct monitoring_mix_data *mix_data)
 	}
 
 	os_atomic_store_bool(&mix_data->shutting_down, true);
-	pthread_join(mix_data->mix_thread, NULL);
+	os_event_signal(mix_data->active_event);
+
+	bool join_thread = false;
+	pthread_mutex_lock(&mix_data->thread_mutex);
+	join_thread = mix_data->thread_started;
+	pthread_mutex_unlock(&mix_data->thread_mutex);
+
+	if (join_thread) {
+		pthread_join(mix_data->mix_thread, NULL);
+	}
 
 	pthread_mutex_lock(&mix_data->outputs_mutex);
 	da_free(mix_data->outputs);
+	os_atomic_set_long(&mix_data->active_outputs, 0);
 	pthread_mutex_unlock(&mix_data->outputs_mutex);
 
 	pthread_mutex_lock(&mix_data->sources_mutex);
@@ -497,6 +558,8 @@ void monitoring_mix_destroy(struct monitoring_mix_data *mix_data)
 	da_free(mix_data->sources);
 	pthread_mutex_unlock(&mix_data->sources_mutex);
 
+	os_event_destroy(mix_data->active_event);
+	pthread_mutex_destroy(&mix_data->thread_mutex);
 	pthread_mutex_destroy(&mix_data->outputs_mutex);
 	pthread_mutex_destroy(&mix_data->sources_mutex);
 
@@ -536,10 +599,15 @@ bool monitoring_mix_output_connect(struct monitoring_mix_data *mix_data, monitor
 		};
 
 		da_push_back(mix_data->outputs, &output);
+		os_atomic_set_long(&mix_data->active_outputs, (long)mix_data->outputs.num);
 		connected = true;
 	}
 
 	pthread_mutex_unlock(&mix_data->outputs_mutex);
+
+	if (connected) {
+		monitoring_mix_maybe_wake(mix_data);
+	}
 
 	return connected;
 }
@@ -557,6 +625,7 @@ void monitoring_mix_output_disconnect(struct monitoring_mix_data *mix_data, moni
 
 	if (idx != DARRAY_INVALID) {
 		da_erase(mix_data->outputs, idx);
+		os_atomic_set_long(&mix_data->active_outputs, (long)mix_data->outputs.num);
 	}
 
 	pthread_mutex_unlock(&mix_data->outputs_mutex);

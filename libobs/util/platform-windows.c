@@ -35,10 +35,70 @@
 
 #define MAX_SZ_LEN 256
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
 static bool have_clockfreq = false;
 static LARGE_INTEGER clock_freq;
 static uint32_t winver = 0;
 static char win_release_id[MAX_SZ_LEN] = "unavailable";
+
+#ifdef _MSC_VER
+static __declspec(thread) HANDLE tl_wait_timer = NULL;
+static __declspec(thread) bool tl_wait_timer_failed = false;
+#else
+static __thread HANDLE tl_wait_timer = NULL;
+static __thread bool tl_wait_timer_failed = false;
+#endif
+
+static volatile LONG legacy_timer_period_enabled = 0;
+
+static inline void ensure_legacy_timer_period(void)
+{
+	if (InterlockedCompareExchange(&legacy_timer_period_enabled, 1, 0) == 0)
+		timeBeginPeriod(1);
+}
+
+static inline HANDLE get_thread_wait_timer(void)
+{
+	if (tl_wait_timer)
+		return tl_wait_timer;
+	if (tl_wait_timer_failed)
+		return NULL;
+
+	tl_wait_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	if (!tl_wait_timer) {
+		tl_wait_timer_failed = true;
+		ensure_legacy_timer_period();
+	}
+
+	return tl_wait_timer;
+}
+
+static inline void close_thread_wait_timer(void)
+{
+	if (tl_wait_timer) {
+		CloseHandle(tl_wait_timer);
+		tl_wait_timer = NULL;
+	}
+}
+
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+static inline void disable_timer_resolution_throttling(void)
+{
+	PROCESS_POWER_THROTTLING_STATE state;
+	memset(&state, 0, sizeof(state));
+	state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+	state.StateMask = 0;
+	SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+}
+#endif
 
 static inline uint64_t get_clockfreq(void)
 {
@@ -338,16 +398,27 @@ void os_cpu_usage_info_destroy(os_cpu_usage_info_t *info)
 bool os_sleepto_ns(uint64_t time_target)
 {
 	const uint64_t freq = get_clockfreq();
-	const LONGLONG count_target = util_mul_div64(time_target, freq, 1000000000);
+	const LONGLONG count_target = (LONGLONG)util_mul_div64(time_target, freq, 1000000000);
 
 	LARGE_INTEGER count;
 	QueryPerformanceCounter(&count);
 
 	const bool stall = count.QuadPart < count_target;
 	if (stall) {
-		const DWORD milliseconds = (DWORD)(((count_target - count.QuadPart) * 1000.0) / freq);
-		if (milliseconds > 1)
-			Sleep(milliseconds - 1);
+		const uint64_t remain_ns = util_mul_div64((uint64_t)(count_target - count.QuadPart), 1000000000, freq);
+		HANDLE timer = get_thread_wait_timer();
+		if (timer) {
+			if (remain_ns > 400000) {
+				LARGE_INTEGER due;
+				due.QuadPart = -(LONGLONG)((remain_ns - 400000) / 100);
+				if (due.QuadPart < 0 && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+					WaitForSingleObject(timer, INFINITE);
+			}
+		} else {
+			const DWORD milliseconds = (DWORD)(remain_ns / 1000000);
+			if (milliseconds > 1)
+				Sleep(milliseconds - 1);
+		}
 
 		for (;;) {
 			QueryPerformanceCounter(&count);
@@ -366,6 +437,26 @@ bool os_sleepto_ns_fast(uint64_t time_target)
 	uint64_t current = os_gettime_ns();
 	if (time_target < current)
 		return false;
+
+	HANDLE timer = get_thread_wait_timer();
+	if (timer) {
+		while (time_target > current) {
+			const uint64_t remain_100ns = (time_target - current) / 100;
+			if (remain_100ns == 0)
+				break;
+
+			LARGE_INTEGER due;
+			due.QuadPart = -(LONGLONG)remain_100ns;
+			if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+				WaitForSingleObject(timer, INFINITE);
+			} else {
+				break;
+			}
+
+			current = os_gettime_ns();
+		}
+		return true;
+	}
 
 	do {
 		uint64_t remain_ms = (time_target - current) / 1000000;
@@ -782,14 +873,18 @@ BOOL WINAPI DllMain(HINSTANCE hinst_dll, DWORD reason, LPVOID reserved)
 	switch (reason) {
 
 	case DLL_PROCESS_ATTACH:
-		timeBeginPeriod(1);
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+		disable_timer_resolution_throttling();
+#endif
 #ifdef PTW32_STATIC_LIB
 		pthread_win32_process_attach_np();
 #endif
 		break;
 
 	case DLL_PROCESS_DETACH:
-		timeEndPeriod(1);
+		close_thread_wait_timer();
+		if (InterlockedCompareExchange(&legacy_timer_period_enabled, 0, 1) == 1)
+			timeEndPeriod(1);
 #ifdef PTW32_STATIC_LIB
 		pthread_win32_process_detach_np();
 #endif
@@ -802,6 +897,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst_dll, DWORD reason, LPVOID reserved)
 		break;
 
 	case DLL_THREAD_DETACH:
+		close_thread_wait_timer();
 #ifdef PTW32_STATIC_LIB
 		pthread_win32_thread_detach_np();
 #endif

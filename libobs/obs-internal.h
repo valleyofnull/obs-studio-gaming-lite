@@ -249,6 +249,9 @@ struct obs_core_hotkeys;
 bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys);
 void obs_hotkeys_platform_free(struct obs_core_hotkeys *hotkeys);
 bool obs_hotkeys_platform_is_pressed(obs_hotkeys_platform_t *context, obs_key_t key);
+#ifdef _WIN32
+void obs_hotkeys_platform_set_vk_cache(obs_hotkeys_platform_t *context, int8_t *vk_cache);
+#endif
 
 const char *obs_get_hotkey_translation(obs_key_t key, const char *def);
 
@@ -374,7 +377,9 @@ struct obs_core_video_mix {
 
 	bool gpu_conversion;
 	const char *conversion_techs[NUM_CHANNELS];
+	gs_technique_t *conversion_tech_ptrs[NUM_CHANNELS];
 	bool conversion_needed;
+	bool raw_surfaces_initialized;
 	float conversion_width_i;
 	float conversion_height_i;
 
@@ -388,6 +393,7 @@ struct obs_core_video_mix {
 
 extern struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi);
 extern void obs_free_video_mix(struct obs_core_video_mix *video);
+extern bool obs_ensure_raw_video_surfaces(struct obs_core_video_mix *video);
 
 struct obs_core_video {
 	graphics_t *graphics;
@@ -403,6 +409,32 @@ struct obs_core_video {
 	gs_effect_t *bilinear_lowres_effect;
 	gs_effect_t *premultiplied_alpha_effect;
 	gs_samplerstate_t *point_sampler;
+
+	/* cached effect parameters */
+	gs_eparam_t *default_param_image;
+	gs_eparam_t *default_param_multiplier;
+	gs_eparam_t *conv_param_image;
+	gs_eparam_t *conv_param_image1;
+	gs_eparam_t *conv_param_image2;
+	gs_eparam_t *conv_param_image3;
+	gs_eparam_t *conv_param_width;
+	gs_eparam_t *conv_param_height;
+	gs_eparam_t *conv_param_width_i;
+	gs_eparam_t *conv_param_height_i;
+	gs_eparam_t *conv_param_width_d2;
+	gs_eparam_t *conv_param_height_d2;
+	gs_eparam_t *conv_param_width_x2_i;
+	gs_eparam_t *conv_param_height_x2_i;
+	gs_eparam_t *conv_param_color_vec0;
+	gs_eparam_t *conv_param_color_vec1;
+	gs_eparam_t *conv_param_color_vec2;
+	gs_eparam_t *conv_param_color_range_min;
+	gs_eparam_t *conv_param_color_range_max;
+	gs_eparam_t *conv_param_sdr_white_nits_over_maximum;
+	gs_eparam_t *conv_param_maximum_over_sdr_white_nits;
+	gs_eparam_t *conv_param_hlg_exponent;
+	gs_eparam_t *conv_param_hdr_lw;
+	gs_eparam_t *conv_param_hdr_lmax;
 
 	uint64_t video_time;
 	uint64_t video_frame_interval_ns;
@@ -503,6 +535,7 @@ struct obs_core_data {
 	obs_data_t *private_data;
 
 	volatile bool valid;
+	volatile long enabled_displays;
 
 	DARRAY(char *) protocols;
 	DARRAY(obs_source_t *) sources_to_tick;
@@ -519,10 +552,12 @@ struct obs_core_hotkeys {
 	pthread_t hotkey_thread;
 	bool hotkey_thread_initialized;
 	os_event_t *stop_event;
+	os_event_t *wake_event;
 	bool thread_disable_press;
 	bool strict_modifiers;
 	bool reroute_hotkeys;
 	DARRAY(obs_hotkey_binding_t) bindings;
+	size_t pressed_bindings_count;
 
 	obs_hotkey_callback_router_func router_func;
 	void *router_func_data;
@@ -879,6 +914,9 @@ struct obs_source {
 	float *audio_mix_buf[MAX_AUDIO_CHANNELS];
 	struct resample_info sample_info;
 	audio_resampler_t *resampler;
+	bool fast_deinterleave_f32;
+	uint32_t audio_rendered_mixes;
+	uint32_t audio_buf_zeroed_mask;
 	pthread_mutex_t audio_actions_mutex;
 	pthread_mutex_t audio_buf_mutex;
 	pthread_mutex_t audio_mutex;
@@ -926,6 +964,7 @@ struct obs_source {
 	uint32_t async_convert_width[MAX_AV_PLANES];
 	uint32_t async_convert_height[MAX_AV_PLANES];
 	uint64_t async_last_rendered_ts;
+	float async_idle_sec;
 
 	pthread_mutex_t caption_cb_mutex;
 	DARRAY(struct caption_cb_info) caption_cb_list;
@@ -1130,6 +1169,7 @@ static inline enum gs_color_space convert_video_space(enum video_format format, 
 }
 
 extern void obs_source_set_texcoords_centered(obs_source_t *source, bool centered);
+extern void obs_source_prepare_async_video(obs_source_t *source);
 extern void obs_source_activate(obs_source_t *source, enum view_type type);
 extern void obs_source_deactivate(obs_source_t *source, enum view_type type);
 extern void obs_source_video_tick(obs_source_t *source, float seconds);
