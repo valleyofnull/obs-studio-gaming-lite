@@ -299,6 +299,8 @@ struct obs_display {
 	uint32_t cx, cy;
 	uint32_t next_cx, next_cy;
 	uint32_t background_color;
+	uint32_t max_fps;
+	uint64_t last_render_ns;
 	gs_swapchain_t *swap;
 	pthread_mutex_t draw_callbacks_mutex;
 	pthread_mutex_t draw_info_mutex;
@@ -376,10 +378,12 @@ struct obs_core_video_mix {
 	struct obs_video_info ovi;
 
 	bool gpu_conversion;
+	bool fused_nv12_scale;
 	const char *conversion_techs[NUM_CHANNELS];
 	gs_technique_t *conversion_tech_ptrs[NUM_CHANNELS];
 	bool conversion_needed;
 	bool raw_surfaces_initialized;
+	uint32_t output_rendered_frame;
 	float conversion_width_i;
 	float conversion_height_i;
 

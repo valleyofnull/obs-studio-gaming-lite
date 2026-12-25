@@ -495,7 +495,7 @@ private:
 	obs_hotkey_id sourceScreenshotHotkey = 0;
 
 	obs_hotkey_pair_id streamingHotkeys, recordingHotkeys, pauseHotkeys, replayBufHotkeys, vcamHotkeys,
-		togglePreviewHotkeys, contextBarHotkeys;
+		togglePreviewHotkeys, contextBarHotkeys, esportModeHotkeys;
 	obs_hotkey_id forceStreamingStopHotkey, splitFileHotkey, addChapterHotkey, saveReplayBufferHotkey;
 
 	void InitHotkeys();
@@ -798,6 +798,11 @@ private slots:
 	 */
 private:
 	bool previewEnabled = true;
+	bool esportMode = false;
+	bool esportPrevPreviewEnabled = true;
+	uint32_t previewMaxFPS = 0;
+	QAction *esportModeAction = nullptr;
+	QPushButton *esportModeButton = nullptr;
 	QPointer<QTimer> nudge_timer;
 	bool recent_nudge = false;
 
@@ -876,6 +881,12 @@ private slots:
 
 	void EnablePreviewDisplay(bool enable);
 	void TogglePreview();
+	void InitEsportMenu();
+	void SetEsportMode(bool enabled);
+	void ToggleEsportMode();
+	void EnableEsportMode();
+	void DisableEsportMode();
+	void SetPreviewMaxFPS(uint32_t maxFps);
 
 public:
 	void addSnapGuide(SnapGuide guide);

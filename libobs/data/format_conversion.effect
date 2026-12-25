@@ -101,6 +101,23 @@ FragPos VSPos(uint id : VERTEXID)
 	return vert_out;
 }
 
+VertTexPos VSTexPos(uint id : VERTEXID)
+{
+	float idHigh = float(id >> 1);
+	float idLow = float(id & uint(1));
+
+	float x = idHigh * 4.0 - 1.0;
+	float y = idLow * 4.0 - 1.0;
+
+	float u = idHigh * 2.0;
+	float v = obs_glsl_compile ? (idLow * 2.0) : (1.0 - idLow * 2.0);
+
+	VertTexPos vert_out;
+	vert_out.uv = float2(u, v);
+	vert_out.pos = float4(x, y, 0.0, 1.0);
+	return vert_out;
+}
+
 VertTexPosWide VSTexPos_Left(uint id : VERTEXID)
 {
 	float idHigh = float(id >> 1);
@@ -219,6 +236,13 @@ VertTexPos VS422Left_Reverse(uint id : VERTEXID)
 float PS_Y(FragPos frag_in) : TARGET
 {
 	float3 rgb = image.Load(int3(frag_in.pos.xy, 0)).rgb;
+	float y = dot(color_vec0.xyz, rgb) + color_vec0.w;
+	return y;
+}
+
+float PS_Y_Sampled(FragTex frag_in) : TARGET
+{
+	float3 rgb = image.Sample(def_sampler, frag_in.uv).rgb;
 	float y = dot(color_vec0.xyz, rgb) + color_vec0.w;
 	return y;
 }
@@ -1171,6 +1195,15 @@ technique NV12_Y
 	{
 		vertex_shader = VSPos(id);
 		pixel_shader  = PS_Y(frag_in);
+	}
+}
+
+technique NV12_Y_Sampled
+{
+	pass
+	{
+		vertex_shader = VSTexPos(id);
+		pixel_shader  = PS_Y_Sampled(frag_in);
 	}
 }
 

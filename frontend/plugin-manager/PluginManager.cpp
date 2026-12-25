@@ -30,6 +30,8 @@
 #include <fstream>
 
 extern bool restart;
+extern bool opt_esport_minimal;
+extern bool opt_no_browser;
 
 namespace OBS {
 
@@ -308,6 +310,39 @@ void PluginManager::disableModules_()
 		if (!moduleInfo.enabled) {
 			obs_add_disabled_module(moduleInfo.module_name.c_str());
 		}
+	}
+
+	const bool minimal = opt_esport_minimal ||
+			     config_get_bool(App()->GetUserConfig(), "BasicWindow", "EsportMinimalPlugins");
+	if (minimal) {
+		/* Skip heavy broadcast/studio/legacy plugins not needed for single-PC esports streaming. */
+		static constexpr const char *kEsportSkippedModules[] = {
+			"aja",
+			"aja-output-ui",
+			"decklink",
+			"decklink-captions",
+			"decklink-output-ui",
+			"vlc-video",
+			"obs-vst",
+			"obs-x264",
+			"obs-websocket",
+			"obs-webrtc",
+			"frontend-tools",
+			"text-freetype2",
+			"obs-libfdk",
+		};
+		for (const char *mod : kEsportSkippedModules) {
+			obs_add_disabled_module(mod);
+		}
+		blog(LOG_INFO, "[Esport Minimal]: Skipping %zu non-essential studio/legacy plugins",
+		     sizeof(kEsportSkippedModules) / sizeof(kEsportSkippedModules[0]));
+	}
+
+	const bool noBrowser = opt_no_browser ||
+			       config_get_bool(App()->GetUserConfig(), "BasicWindow", "EsportDisableBrowser");
+	if (noBrowser) {
+		obs_add_disabled_module("obs-browser");
+		blog(LOG_INFO, "[Esport Minimal]: Skipping obs-browser (CEF disabled)");
 	}
 }
 

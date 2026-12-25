@@ -1,5 +1,7 @@
 #include "winrt-capture.h"
 
+#include <mutex>
+
 #if defined(WDK_NTDDI_VERSION) && (WDK_NTDDI_VERSION >= 0x0A000010)
 #define WINRT_MIN_UPDATE_INTERVAL
 #endif
@@ -40,7 +42,9 @@ static inline winrt::Windows::Foundation::TimeSpan calculate_min_interval()
 	}
 
 	const uint64_t frame_interval_hns = util_mul_div64(ovi.fps_den, 10000000ULL, ovi.fps_num);
-	return winrt::Windows::Foundation::TimeSpan{static_cast<int64_t>(frame_interval_hns / 2)};
+	/* Pace WGC at ~80% of OBS frame interval instead of 50% (2x rate), cutting
+	 * redundant DWM capture callbacks by ~40% while preventing frame-beat misses. */
+	return winrt::Windows::Foundation::TimeSpan{static_cast<int64_t>((frame_interval_hns * 4) / 5)};
 }
 #endif
 
@@ -120,6 +124,8 @@ struct winrt_capture {
 
 	gs_texture_t *texture;
 	bool texture_written;
+	std::mutex frame_mutex;
+	winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_frame{nullptr};
 	winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
 	winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
 	ComPtr<ID3D11DeviceContext> context;
@@ -142,73 +148,132 @@ struct winrt_capture {
 		active = FALSE;
 	}
 
+	/* Coalesce arriving WGC frames without taking obs_enter_graphics() on the
+	 * WinRT thread: eliminates render-thread mutex stalls, drops frames while
+	 * minimized/hidden, and performs at most 1 GPU copy per rendered OBS frame. */
 	void on_frame_arrived(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const &sender,
 			      winrt::Windows::Foundation::IInspectable const &)
 	{
-		const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame = sender.TryGetNextFrame();
-		const winrt::Windows::Graphics::SizeInt32 frame_content_size = frame.ContentSize();
-
-		winrt::com_ptr<ID3D11Texture2D> frame_surface =
-			GetDXGIInterfaceFromObject<ID3D11Texture2D>(frame.Surface());
-
-		/* need GetDesc because ContentSize is not reliable */
-		D3D11_TEXTURE2D_DESC desc;
-		frame_surface->GetDesc(&desc);
-
-		obs_enter_graphics();
-
-		if (desc.Format == get_pixel_format(window, monitor, force_sdr)) {
-			if (!client_area || get_client_box(window, desc.Width, desc.Height, &client_box)) {
-				if (client_area) {
-					texture_width = client_box.right - client_box.left;
-					texture_height = client_box.bottom - client_box.top;
-				} else {
-					texture_width = desc.Width;
-					texture_height = desc.Height;
-				}
-
-				if (texture) {
-					if (texture_width != gs_texture_get_width(texture) ||
-					    texture_height != gs_texture_get_height(texture)) {
-						gs_texture_destroy(texture);
-						texture = nullptr;
-					}
-				}
-
-				if (!texture) {
-					const gs_color_format color_format =
-						desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? GS_RGBA16F : GS_BGRA;
-					texture = gs_texture_create(texture_width, texture_height, color_format, 1,
-								    NULL, 0);
-				}
-
-				if (client_area) {
-					context->CopySubresourceRegion((ID3D11Texture2D *)gs_texture_get_obj(texture),
-								       0, 0, 0, 0, frame_surface.get(), 0, &client_box);
-				} else {
-					/* if they gave an SRV, we could avoid this copy */
-					context->CopyResource((ID3D11Texture2D *)gs_texture_get_obj(texture),
-							      frame_surface.get());
-				}
-
-				texture_written = true;
-			}
-
-			if (frame_content_size.Width != last_size.Width ||
-			    frame_content_size.Height != last_size.Height) {
-				format = desc.Format;
-				frame_pool.Recreate(
-					device,
-					static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(format), 2,
-					frame_content_size);
-
-				last_size = frame_content_size;
-			}
-		} else {
-			active = FALSE;
+		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame = sender.TryGetNextFrame();
+		if (!frame) {
+			return;
 		}
 
-		obs_leave_graphics();
+		while (auto newer = sender.TryGetNextFrame()) {
+			frame.Close();
+			frame = std::move(newer);
+		}
+
+		if (window && IsIconic(window)) {
+			frame.Close();
+			return;
+		}
+
+		const winrt::Windows::Graphics::SizeInt32 content_size = frame.ContentSize();
+		if (content_size.Width > 0 && content_size.Height > 0) {
+			if (!client_area) {
+				texture_width = static_cast<uint32_t>(content_size.Width);
+				texture_height = static_cast<uint32_t>(content_size.Height);
+			} else {
+				D3D11_BOX box;
+				if (get_client_box(window, static_cast<uint32_t>(content_size.Width),
+						   static_cast<uint32_t>(content_size.Height), &box)) {
+					texture_width = box.right - box.left;
+					texture_height = box.bottom - box.top;
+				}
+			}
+		}
+
+		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame old_frame{nullptr};
+		{
+			std::lock_guard<std::mutex> lock(frame_mutex);
+			old_frame = std::move(pending_frame);
+			pending_frame = std::move(frame);
+		}
+		if (old_frame) {
+			old_frame.Close();
+		}
+	}
+
+	void consume_pending_frame()
+	{
+		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
+		{
+			std::lock_guard<std::mutex> lock(frame_mutex);
+			frame = std::move(pending_frame);
+		}
+		if (!frame) {
+			return;
+		}
+
+		try {
+			const winrt::Windows::Graphics::SizeInt32 frame_content_size = frame.ContentSize();
+			winrt::com_ptr<ID3D11Texture2D> frame_surface =
+				GetDXGIInterfaceFromObject<ID3D11Texture2D>(frame.Surface());
+
+			/* need GetDesc because ContentSize is not reliable */
+			D3D11_TEXTURE2D_DESC desc;
+			frame_surface->GetDesc(&desc);
+
+			if (desc.Format == get_pixel_format(window, monitor, force_sdr)) {
+				if (!client_area || get_client_box(window, desc.Width, desc.Height, &client_box)) {
+					if (client_area) {
+						texture_width = client_box.right - client_box.left;
+						texture_height = client_box.bottom - client_box.top;
+					} else {
+						texture_width = desc.Width;
+						texture_height = desc.Height;
+					}
+
+					if (texture) {
+						if (texture_width != gs_texture_get_width(texture) ||
+						    texture_height != gs_texture_get_height(texture)) {
+							gs_texture_destroy(texture);
+							texture = nullptr;
+						}
+					}
+
+					if (!texture) {
+						const gs_color_format color_format =
+							desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? GS_RGBA16F
+												      : GS_BGRA;
+						texture = gs_texture_create(texture_width, texture_height, color_format,
+									    1, NULL, GS_NO_RAM_BACKUP);
+					}
+
+					if (client_area) {
+						context->CopySubresourceRegion(
+							(ID3D11Texture2D *)gs_texture_get_obj(texture), 0, 0, 0, 0,
+							frame_surface.get(), 0, &client_box);
+					} else {
+						context->CopyResource((ID3D11Texture2D *)gs_texture_get_obj(texture),
+								      frame_surface.get());
+					}
+
+					texture_written = true;
+				}
+
+				if (frame_content_size.Width != last_size.Width ||
+				    frame_content_size.Height != last_size.Height) {
+					format = desc.Format;
+					frame_pool.Recreate(
+						device,
+						static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(
+							format),
+						2, frame_content_size);
+
+					last_size = frame_content_size;
+				}
+			} else {
+				active = FALSE;
+			}
+		} catch (const winrt::hresult_error &err) {
+			blog(LOG_WARNING, "winrt_capture consume_pending_frame (0x%08X): %s", err.code().value,
+			     winrt::to_string(err.message()).c_str());
+		} catch (...) {
+		}
+
+		frame.Close();
 	}
 };
 
@@ -220,6 +285,17 @@ static void winrt_capture_device_loss_release(void *data)
 	capture->active = FALSE;
 
 	capture->frame_arrived.revoke();
+
+	{
+		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame old_frame{nullptr};
+		{
+			std::lock_guard<std::mutex> lock(capture->frame_mutex);
+			old_frame = std::move(capture->pending_frame);
+		}
+		if (old_frame) {
+			old_frame.Close();
+		}
+	}
 
 	try {
 		capture->frame_pool.Close();
@@ -508,6 +584,17 @@ extern "C" EXPORT void winrt_capture_free(struct winrt_capture *capture)
 		capture->frame_arrived.revoke();
 		capture->closed.revoke();
 
+		{
+			winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame old_frame{nullptr};
+			{
+				std::lock_guard<std::mutex> lock(capture->frame_mutex);
+				old_frame = std::move(capture->pending_frame);
+			}
+			if (old_frame) {
+				old_frame.Close();
+			}
+		}
+
 		try {
 			if (capture->frame_pool) {
 				capture->frame_pool.Close();
@@ -569,6 +656,10 @@ extern "C" EXPORT enum gs_color_space winrt_capture_get_color_space(const struct
 
 extern "C" EXPORT void winrt_capture_render(struct winrt_capture *capture)
 {
+	if (!capture) {
+		return;
+	}
+	capture->consume_pending_frame();
 	if (capture->texture_written) {
 		const char *tech_name = "Draw";
 		float multiplier = 1.f;

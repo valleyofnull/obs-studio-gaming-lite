@@ -60,6 +60,8 @@ bool portable_mode = false;
 bool steam = false;
 bool safe_mode = false;
 bool disable_3p_plugins = false;
+bool opt_esport_minimal = false;
+bool opt_no_browser = false;
 static bool unclean_shutdown = false;
 bool multi = false;
 static bool log_verbose = false;
@@ -1034,6 +1036,12 @@ int main(int argc, char *argv[])
 
 		} else if (arg_is(argv[i], "--enable-profiler", nullptr)) {
 			opt_enable_profiler = true;
+
+		} else if (arg_is(argv[i], "--esport-minimal", nullptr)) {
+			opt_esport_minimal = true;
+
+		} else if (arg_is(argv[i], "--no-browser", nullptr)) {
+			opt_no_browser = true;
 
 		} else if (arg_is(argv[i], "--steam", nullptr)) {
 			steam = true;

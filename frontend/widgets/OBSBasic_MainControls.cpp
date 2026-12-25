@@ -609,12 +609,16 @@ void OBSBasic::SetShowing(bool showing)
 		}
 		QTimer::singleShot(0, this, &OBSBasic::show);
 
-		VolumeMeter::setGlobalPaused(false);
-		if (cpuUsageTimer)
-			cpuUsageTimer->start(3000);
+		if (!esportMode) {
+			VolumeMeter::setGlobalPaused(false);
+			if (cpuUsageTimer)
+				cpuUsageTimer->start(3000);
 
-		if (previewEnabled) {
-			EnablePreviewDisplay(true);
+			if (previewEnabled) {
+				EnablePreviewDisplay(true);
+			}
+		} else if (cpuUsageTimer) {
+			cpuUsageTimer->start(5000);
 		}
 
 #ifdef __APPLE__

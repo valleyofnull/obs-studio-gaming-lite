@@ -499,9 +499,12 @@ static void load_all_callback(void *param, const struct obs_module_info2 *info)
 		return;
 	}
 
-	if (info->type != OBS_MODULE_TYPE_CORE && is_disabled_module(info->name)) {
-		obs_create_disabled_module(&disabled_module, info->bin_path, info->data_path, OBS_MODULE_DISABLED);
-		blog(LOG_WARNING, "Skipping module '%s', is disabled", info->name);
+	if (is_disabled_module(info->name)) {
+		if (info->type != OBS_MODULE_TYPE_CORE) {
+			obs_create_disabled_module(&disabled_module, info->bin_path, info->data_path,
+						   OBS_MODULE_DISABLED);
+		}
+		blog(LOG_INFO, "Skipping module '%s', is disabled", info->name);
 		return;
 	}
 

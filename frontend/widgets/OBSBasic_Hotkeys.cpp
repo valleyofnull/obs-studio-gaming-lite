@@ -253,6 +253,13 @@ void OBSBasic::CreateHotkeys()
 		MAKE_CALLBACK(basic.previewEnabled, basic.DisablePreview, "Disabling preview"), this, this);
 	LoadHotkeyPair(togglePreviewHotkeys, "OBSBasic.EnablePreview", "OBSBasic.DisablePreview");
 
+	esportModeHotkeys = obs_hotkey_pair_register_frontend(
+		"OBSBasic.EnableEsportMode", Str("Basic.Esport.EnableHotkey"), "OBSBasic.DisableEsportMode",
+		Str("Basic.Esport.DisableHotkey"),
+		MAKE_CALLBACK(!basic.esportMode, basic.EnableEsportMode, "Enabling Esport Mode"),
+		MAKE_CALLBACK(basic.esportMode, basic.DisableEsportMode, "Disabling Esport Mode"), this, this);
+	LoadHotkeyPair(esportModeHotkeys, "OBSBasic.EnableEsportMode", "OBSBasic.DisableEsportMode");
+
 	togglePreviewProgramHotkeys = obs_hotkey_pair_register_frontend(
 		"OBSBasic.EnablePreviewProgram", Str("Basic.EnablePreviewProgramMode"),
 		"OBSBasic.DisablePreviewProgram", Str("Basic.DisablePreviewProgramMode"),
@@ -325,6 +332,7 @@ void OBSBasic::ClearHotkeys()
 	obs_hotkey_unregister(saveReplayBufferHotkey);
 	obs_hotkey_pair_unregister(vcamHotkeys);
 	obs_hotkey_pair_unregister(togglePreviewHotkeys);
+	obs_hotkey_pair_unregister(esportModeHotkeys);
 	obs_hotkey_pair_unregister(contextBarHotkeys);
 	obs_hotkey_pair_unregister(togglePreviewProgramHotkeys);
 	obs_hotkey_unregister(forceStreamingStopHotkey);

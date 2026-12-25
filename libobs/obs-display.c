@@ -258,10 +258,22 @@ void render_display(struct obs_display *display)
 	cx = display->next_cx;
 	cy = display->next_cy;
 	update_color_space = display->update_color_space;
+	const uint32_t max_fps = display->max_fps;
 
 	display->update_color_space = false;
 
 	pthread_mutex_unlock(&display->draw_info_mutex);
+
+	/* Independent preview FPS limiter: cuts DWM swapchain presents on secondary
+	 * monitors without affecting stream/recording output frame rate. */
+	if (max_fps > 0 && !update_color_space && display->cx == cx && display->cy == cy) {
+		const uint64_t now = os_gettime_ns();
+		const uint64_t min_interval = 1000000000ULL / (uint64_t)max_fps;
+		if (display->last_render_ns && (now - display->last_render_ns + 1000000ULL) < min_interval) {
+			return;
+		}
+		display->last_render_ns = now;
+	}
 
 	/* -------------------------------------------- */
 
@@ -308,6 +320,28 @@ void obs_display_set_enabled(obs_display_t *display, bool enable)
 bool obs_display_enabled(obs_display_t *display)
 {
 	return display ? display->enabled : false;
+}
+
+void obs_display_set_max_fps(obs_display_t *display, uint32_t max_fps)
+{
+	if (!display)
+		return;
+
+	pthread_mutex_lock(&display->draw_info_mutex);
+	display->max_fps = max_fps;
+	display->last_render_ns = 0;
+	pthread_mutex_unlock(&display->draw_info_mutex);
+}
+
+uint32_t obs_display_get_max_fps(obs_display_t *display)
+{
+	if (!display)
+		return 0;
+
+	pthread_mutex_lock(&display->draw_info_mutex);
+	const uint32_t max_fps = display->max_fps;
+	pthread_mutex_unlock(&display->draw_info_mutex);
+	return max_fps;
 }
 
 void obs_display_set_background_color(obs_display_t *display, uint32_t color)

@@ -48,6 +48,7 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 	const struct video_output_info *info = video_output_get_info(video->video);
 
 	video->conversion_needed = false;
+	video->fused_nv12_scale = false;
 	video->conversion_techs[0] = NULL;
 	video->conversion_techs[1] = NULL;
 	video->conversion_techs[2] = NULL;
@@ -67,9 +68,19 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		break;
 	case VIDEO_FORMAT_NV12:
 		video->conversion_needed = true;
-		video->conversion_techs[0] = "NV12_Y";
-		video->conversion_techs[1] = "NV12_UV";
 		video->conversion_width_i = 1.f / (float)info->width;
+		if (video->gpu_conversion && info->colorspace != VIDEO_CS_2100_PQ &&
+		    info->colorspace != VIDEO_CS_2100_HLG &&
+		    (info->width != video->ovi.base_width || info->height != video->ovi.base_height) &&
+		    (video->ovi.scale_type == OBS_SCALE_BILINEAR ||
+		     (labs((long)video->ovi.base_width - (long)info->width) <= 16 &&
+		      labs((long)video->ovi.base_height - (long)info->height) <= 16))) {
+			video->fused_nv12_scale = true;
+			video->conversion_techs[0] = "NV12_Y_Sampled";
+		} else {
+			video->conversion_techs[0] = "NV12_Y";
+		}
+		video->conversion_techs[1] = "NV12_UV";
 		break;
 	case VIDEO_FORMAT_I444:
 		video->conversion_needed = true;
@@ -487,7 +498,8 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 	if (!video->render_texture)
 		success = false;
 
-	if (info->width != video->ovi.base_width || info->height != video->ovi.base_height) {
+	if (!video->fused_nv12_scale &&
+	    (info->width != video->ovi.base_width || info->height != video->ovi.base_height)) {
 		video->output_texture = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
 		if (!video->output_texture)
 			success = false;

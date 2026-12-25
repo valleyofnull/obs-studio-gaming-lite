@@ -73,9 +73,13 @@ struct Vst3AudioData {
 	DARRAY(float) outputData;
 
 	std::atomic<bool> bypass = true;
+	std::atomic<bool> silenceBypassEnabled = true;
 	std::atomic<bool> sidechainEnabled = false;
 	std::atomic<bool> noview = true;
 	std::atomic_flag initInProgress = ATOMIC_FLAG_INIT;
+
+	uint32_t silentBlocks = 0;
+	bool silenceBypassed = false;
 
 	std::atomic<bool> hasSidechain = false;
 	obs_weak_source_t *weakSidechain = nullptr;

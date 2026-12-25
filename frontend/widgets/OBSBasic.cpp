@@ -1059,6 +1059,7 @@ void OBSBasic::OBSInit()
 
 	auto addDisplay = [this](OBSQTDisplay *window) {
 		obs_display_add_draw_callback(window->GetDisplay(), OBSBasic::RenderMain, this);
+		obs_display_set_max_fps(window->GetDisplay(), previewMaxFPS);
 
 		struct obs_video_info ovi;
 		if (obs_get_video_info(&ovi)) {
@@ -1067,6 +1068,8 @@ void OBSBasic::OBSInit()
 	};
 
 	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, addDisplay);
+
+	InitEsportMenu();
 
 	/* Show the main window, unless the tray icon isn't available
 	 * or neither the setting nor flag for starting minimized is set. */
@@ -1684,15 +1687,181 @@ void OBSBasic::changeEvent(QEvent *event)
 				EnablePreviewDisplay(false);
 			}
 		} else if (stateEvent->oldState() & Qt::WindowMinimized && isVisible()) {
-			VolumeMeter::setGlobalPaused(false);
-			if (cpuUsageTimer)
-				cpuUsageTimer->start(3000);
+			if (!esportMode) {
+				VolumeMeter::setGlobalPaused(false);
+				if (cpuUsageTimer)
+					cpuUsageTimer->start(3000);
 
-			if (previewEnabled) {
-				EnablePreviewDisplay(true);
+				if (previewEnabled) {
+					EnablePreviewDisplay(true);
+				}
+			} else if (cpuUsageTimer) {
+				cpuUsageTimer->start(5000);
 			}
 		}
 	}
+}
+
+void OBSBasic::SetPreviewMaxFPS(uint32_t maxFps)
+{
+	previewMaxFPS = maxFps;
+	config_set_uint(App()->GetUserConfig(), "BasicWindow", "PreviewMaxFPS", maxFps);
+	if (ui->preview && ui->preview->GetDisplay()) {
+		obs_display_set_max_fps(ui->preview->GetDisplay(), maxFps);
+	}
+}
+
+void OBSBasic::SetEsportMode(bool enabled)
+{
+	if (esportMode == enabled) {
+		return;
+	}
+	esportMode = enabled;
+
+	if (enabled) {
+		esportPrevPreviewEnabled = previewEnabled;
+		if (previewEnabled && !IsPreviewProgramMode()) {
+			previewEnabled = false;
+			EnablePreviewDisplay(false);
+		}
+		VolumeMeter::setGlobalPaused(true);
+		if (cpuUsageTimer) {
+			cpuUsageTimer->start(5000);
+		}
+	} else {
+		VolumeMeter::setGlobalPaused(false);
+		if (cpuUsageTimer) {
+			cpuUsageTimer->start(3000);
+		}
+		if (esportPrevPreviewEnabled && !previewEnabled) {
+			previewEnabled = true;
+			EnablePreviewDisplay(true);
+		}
+	}
+
+	if (esportModeAction) {
+		esportModeAction->blockSignals(true);
+		esportModeAction->setChecked(enabled);
+		esportModeAction->blockSignals(false);
+	}
+	if (esportModeButton) {
+		esportModeButton->blockSignals(true);
+		esportModeButton->setChecked(enabled);
+		esportModeButton->setText(enabled ? QTStr("Basic.Esport.StatusButton.On")
+						  : QTStr("Basic.Esport.StatusButton.Off"));
+		esportModeButton->setStyleSheet(
+			enabled ? "QPushButton { padding: 1px 8px; font-weight: bold; color: #0b1b13; "
+				  "background-color: #2ecc71; border-radius: 3px; }"
+				: "QPushButton { padding: 1px 8px; border-radius: 3px; }");
+		esportModeButton->blockSignals(false);
+	}
+}
+
+void OBSBasic::ToggleEsportMode()
+{
+	SetEsportMode(!esportMode);
+}
+
+void OBSBasic::EnableEsportMode()
+{
+	SetEsportMode(true);
+}
+
+void OBSBasic::DisableEsportMode()
+{
+	SetEsportMode(false);
+}
+
+void OBSBasic::InitEsportMenu()
+{
+	config_t *userCfg = App()->GetUserConfig();
+
+	if (config_has_user_value(userCfg, "BasicWindow", "PreviewMaxFPS")) {
+		previewMaxFPS = static_cast<uint32_t>(config_get_uint(userCfg, "BasicWindow", "PreviewMaxFPS"));
+	} else {
+		previewMaxFPS = 0;
+	}
+	if (ui->preview && ui->preview->GetDisplay()) {
+		obs_display_set_max_fps(ui->preview->GetDisplay(), previewMaxFPS);
+	}
+
+	const bool browserCap30 = config_has_user_value(userCfg, "BasicWindow", "BrowserEsportCap30FPS")
+					  ? config_get_bool(userCfg, "BasicWindow", "BrowserEsportCap30FPS")
+					  : true;
+	{
+		OBSDataAutoRelease priv = obs_get_private_data();
+		if (priv) {
+			obs_data_set_bool(priv, "BrowserEsportCap30FPS", browserCap30);
+		}
+	}
+
+	QMenu *esportMenu = ui->menubar->addMenu(QTStr("Basic.Esport.Menu"));
+
+	esportModeAction = esportMenu->addAction(QTStr("Basic.Esport.Mode"));
+	esportModeAction->setCheckable(true);
+	esportModeAction->setChecked(false);
+	connect(esportModeAction, &QAction::toggled, this, &OBSBasic::SetEsportMode);
+
+	QMenu *previewFpsMenu = esportMenu->addMenu(QTStr("Basic.Esport.PreviewMaxFPS"));
+	QActionGroup *fpsGroup = new QActionGroup(previewFpsMenu);
+	fpsGroup->setExclusive(true);
+
+	struct FpsChoice {
+		uint32_t fps;
+		const char *labelKey;
+	};
+	static constexpr FpsChoice kFpsChoices[] = {
+		{0, "Basic.Esport.PreviewMaxFPS.Unlimited"},
+		{30, "Basic.Esport.PreviewMaxFPS.30"},
+		{15, "Basic.Esport.PreviewMaxFPS.15"},
+		{10, "Basic.Esport.PreviewMaxFPS.10"},
+	};
+	for (const auto &choice : kFpsChoices) {
+		QAction *act = previewFpsMenu->addAction(QTStr(choice.labelKey));
+		act->setCheckable(true);
+		act->setChecked(previewMaxFPS == choice.fps);
+		fpsGroup->addAction(act);
+		connect(act, &QAction::triggered, this, [this, fps = choice.fps]() { SetPreviewMaxFPS(fps); });
+	}
+
+	esportMenu->addSeparator();
+
+	QAction *browserCapAct = esportMenu->addAction(QTStr("Basic.Esport.BrowserCap30"));
+	browserCapAct->setCheckable(true);
+	browserCapAct->setChecked(browserCap30);
+	connect(browserCapAct, &QAction::toggled, this, [](bool checked) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "BrowserEsportCap30FPS", checked);
+		OBSDataAutoRelease priv = obs_get_private_data();
+		if (priv) {
+			obs_data_set_bool(priv, "BrowserEsportCap30FPS", checked);
+		}
+	});
+
+	QAction *minimalPluginsAct = esportMenu->addAction(QTStr("Basic.Esport.MinimalPlugins"));
+	minimalPluginsAct->setCheckable(true);
+	minimalPluginsAct->setChecked(config_get_bool(userCfg, "BasicWindow", "EsportMinimalPlugins"));
+	connect(minimalPluginsAct, &QAction::toggled, this, [this](bool checked) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "EsportMinimalPlugins", checked);
+		ui->statusbar->showMessage(QTStr("Basic.Esport.RestartRequired"), 5000);
+	});
+
+	QAction *disableBrowserAct = esportMenu->addAction(QTStr("Basic.Esport.DisableBrowser"));
+	disableBrowserAct->setCheckable(true);
+	disableBrowserAct->setChecked(config_get_bool(userCfg, "BasicWindow", "EsportDisableBrowser"));
+	connect(disableBrowserAct, &QAction::toggled, this, [this](bool checked) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "EsportDisableBrowser", checked);
+		ui->statusbar->showMessage(QTStr("Basic.Esport.RestartRequired"), 5000);
+	});
+
+	/* One-click Esport Lock toggle pill in the status bar */
+	esportModeButton = new QPushButton(QTStr("Basic.Esport.StatusButton.Off"), ui->statusbar);
+	esportModeButton->setCheckable(true);
+	esportModeButton->setChecked(false);
+	esportModeButton->setFlat(false);
+	esportModeButton->setToolTip(QTStr("Basic.Esport.Mode.ToolTip"));
+	esportModeButton->setStyleSheet("QPushButton { padding: 1px 8px; border-radius: 3px; }");
+	connect(esportModeButton, &QPushButton::toggled, this, &OBSBasic::SetEsportMode);
+	ui->statusbar->insertPermanentWidget(0, esportModeButton);
 }
 
 void OBSBasic::GetFPSCommon(uint32_t &num, uint32_t &den) const

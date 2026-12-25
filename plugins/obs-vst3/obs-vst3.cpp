@@ -811,6 +811,9 @@ static void vst3Update(void *data, obs_data_t *settings)
 		return;
 	}
 
+	filterData->silenceBypassEnabled.store(obs_data_get_bool(settings, "silence_bypass"),
+					       std::memory_order_relaxed);
+
 	std::string vst3PluginId(obs_data_get_string(settings, S_PLUGIN));
 
 	if (vst3PluginId.empty()) {
@@ -1060,6 +1063,20 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 	}
 }
 
+static inline bool vst3BufferIsSilent(const float *buf, size_t frames)
+{
+	if (!buf) {
+		return true;
+	}
+	constexpr float kSilenceThreshold = 1e-6f;
+	for (size_t i = 0; i < frames; ++i) {
+		if (buf[i] > kSilenceThreshold || buf[i] < -kSilenceThreshold) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static inline void process(struct Vst3AudioData *filterData, const std::shared_ptr<VST3Plugin> &plugin)
 {
 	const int numberChannels = static_cast<int>(filterData->channels);
@@ -1067,6 +1084,46 @@ static inline void process(struct Vst3AudioData *filterData, const std::shared_p
 	const size_t segmentSize = filterData->frames * sizeof(float);
 
 	preprocessInput(filterData, plugin);
+
+	/* Automatic silence/mute CPU bypass:
+	 * After 500 ms (50 x 10ms blocks) of digital silence (< -120 dBFS) or parent mute,
+	 * skip VST3 DSP processing completely (0% CPU) and wake immediately on the first
+	 * non-silent block with zero attack clipping. */
+	if (filterData->silenceBypassEnabled.load(std::memory_order_relaxed)) {
+		obs_source_t *parent = obs_filter_get_parent(filterData->context);
+		bool blockSilent = parent && obs_source_muted(parent);
+		if (!blockSilent) {
+			blockSilent = true;
+			for (int ch = 0; ch < numberChannels; ++ch) {
+				if (!vst3BufferIsSilent(plugin->channelBuffer32(Steinberg::Vst::kInput, ch),
+							filterData->frames)) {
+					blockSilent = false;
+					break;
+				}
+			}
+		}
+
+		if (blockSilent) {
+			constexpr uint32_t kSilenceBypassBlocks = 50; /* 500 ms tail grace */
+			if (filterData->silentBlocks < kSilenceBypassBlocks) {
+				filterData->silentBlocks++;
+			}
+			if (filterData->silentBlocks >= kSilenceBypassBlocks) {
+				filterData->silenceBypassed = true;
+				for (int ch = 0; ch < numberChannels; ++ch) {
+					deque_push_back_zero(&filterData->outputBuffers[ch], segmentSize);
+				}
+				return;
+			}
+		} else {
+			filterData->silentBlocks = 0;
+			filterData->silenceBypassed = false;
+		}
+	} else {
+		filterData->silentBlocks = 0;
+		filterData->silenceBypassed = false;
+	}
+
 	plugin->process(frames);
 
 	// Push directly from VST3 output channel buffers into output ring buffers.
@@ -1447,12 +1504,19 @@ static obs_properties_t *vst3Properties(void *data)
 	obs_property_set_enabled(rescan, scanDone);
 	obs_property_set_visible(noview, pluginReady && !hasView);
 
+	obs_properties_add_bool(props, "silence_bypass", "Auto-bypass DSP when muted / silent (0% CPU)");
+
 	if (filterData->lastInitFailed) {
 		obs_property_t *err = obs_properties_add_text(props, S_ERR, TEXT_ERR, OBS_TEXT_INFO);
 		obs_property_text_set_info_type(err, OBS_TEXT_INFO_ERROR);
 	}
 
 	return props;
+}
+
+static void vst3Defaults(obs_data_t *settings)
+{
+	obs_data_set_default_bool(settings, "silence_bypass", true);
 }
 
 void register_vst3_source()
@@ -1462,6 +1526,7 @@ void register_vst3_source()
 	vst3_filter.type = OBS_SOURCE_TYPE_FILTER;
 	vst3_filter.output_flags = OBS_SOURCE_AUDIO;
 	vst3_filter.get_name = vst3Name;
+	vst3_filter.get_defaults = vst3Defaults;
 	vst3_filter.create = vst3Create;
 	vst3_filter.destroy = vst3Destroy;
 	vst3_filter.update = vst3Update;

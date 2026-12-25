@@ -219,15 +219,15 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 	profile_end(render_main_texture_name);
 }
 
-static inline gs_effect_t *get_scale_effect_internal(struct obs_core_video_mix *mix)
+static inline gs_effect_t *get_scale_effect_internal(struct obs_core_video_mix *mix, uint32_t src_width,
+						     uint32_t src_height, uint32_t dst_width, uint32_t dst_height)
 {
 	struct obs_core_video *video = &obs->video;
-	const struct video_output_info *info = video_output_get_info(mix->video);
 
-	/* if the dimension is under half the size of the original image,
+	/* if the dimension is under half the size of the source image,
 	 * bicubic/lanczos can't sample enough pixels to create an accurate
 	 * image, so use the bilinear low resolution effect instead */
-	if (info->width < (mix->ovi.base_width / 2) && info->height < (mix->ovi.base_height / 2)) {
+	if (dst_width < (src_width / 2) && dst_height < (src_height / 2)) {
 		return video->bilinear_lowres_effect;
 	}
 
@@ -245,46 +245,92 @@ static inline gs_effect_t *get_scale_effect_internal(struct obs_core_video_mix *
 	return video->bicubic_effect;
 }
 
-static inline bool resolution_close(struct obs_core_video_mix *mix, uint32_t width, uint32_t height)
+static inline bool resolution_close_dims(uint32_t src_width, uint32_t src_height, uint32_t width, uint32_t height)
 {
-	long width_cmp = (long)mix->ovi.base_width - (long)width;
-	long height_cmp = (long)mix->ovi.base_height - (long)height;
+	long width_cmp = (long)src_width - (long)width;
+	long height_cmp = (long)src_height - (long)height;
 
 	return labs(width_cmp) <= 16 && labs(height_cmp) <= 16;
 }
 
-static inline gs_effect_t *get_scale_effect(struct obs_core_video_mix *mix, uint32_t width, uint32_t height)
+static inline gs_effect_t *get_scale_effect(struct obs_core_video_mix *mix, uint32_t src_width, uint32_t src_height,
+					    uint32_t width, uint32_t height)
 {
 	struct obs_core_video *video = &obs->video;
 
-	if (resolution_close(mix, width, height)) {
+	if (resolution_close_dims(src_width, src_height, width, height)) {
 		return video->default_effect;
 	} else {
 		/* if the scale method couldn't be loaded, use either bicubic
 		 * or bilinear by default */
-		gs_effect_t *effect = get_scale_effect_internal(mix);
+		gs_effect_t *effect = get_scale_effect_internal(mix, src_width, src_height, width, height);
 		if (!effect)
 			effect = !!video->bicubic_effect ? video->bicubic_effect : video->default_effect;
 		return effect;
 	}
 }
 
+/* Downscale pyramid helper for Enhanced Broadcasting / multi-track mixes:
+ * finds the smallest already-rendered texture from this exact frame (same view
+ * and color space) whose dimensions are >= target_w x target_h, dramatically
+ * cutting VRAM texture bandwidth on secondary renditions (720p/480p/360p/160p). */
+static inline gs_texture_t *find_pyramid_source_texture(struct obs_core_video_mix *mix, gs_texture_t *base_tex,
+							uint32_t target_w, uint32_t target_h)
+{
+	gs_texture_t *best = base_tex;
+	uint64_t best_pixels = (uint64_t)gs_texture_get_width(base_tex) * (uint64_t)gs_texture_get_height(base_tex);
+	const uint32_t cur_frame = obs->video.total_frames;
+
+	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
+		const struct obs_core_video_mix *other = obs->video.mixes.array[i];
+		if (other == mix)
+			break;
+		if (other->view != mix->view || other->render_space != mix->render_space)
+			continue;
+		if (!other->output_texture || other->output_rendered_frame != cur_frame)
+			continue;
+
+		const uint32_t ow = gs_texture_get_width(other->output_texture);
+		const uint32_t oh = gs_texture_get_height(other->output_texture);
+		if (ow >= target_w && oh >= target_h) {
+			const uint64_t pixels = (uint64_t)ow * (uint64_t)oh;
+			if (pixels < best_pixels) {
+				best = other->output_texture;
+				best_pixels = pixels;
+			}
+		}
+	}
+
+	return best;
+}
+
 static const char *render_output_texture_name = "render_output_texture";
 static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix, gs_texture_t *src_texture)
 {
-	struct obs_video_info *const ovi = &mix->ovi;
-	gs_texture_t *texture = src_texture ? src_texture : mix->render_texture;
+	const struct video_output_info *info = video_output_get_info(mix->video);
+	gs_texture_t *base_tex = src_texture ? src_texture : mix->render_texture;
 	gs_texture_t *target = mix->output_texture;
-	if (!target)
-		return texture;
+
+	/* Fused single-pass bilinear NV12 scaling: skip intermediate output_texture
+	 * completely and feed the tightest pyramid texture directly to NV12_Y_Sampled + NV12_UV. */
+	if (mix->fused_nv12_scale || !target) {
+		if (info->width != gs_texture_get_width(base_tex) || info->height != gs_texture_get_height(base_tex)) {
+			return find_pyramid_source_texture(mix, base_tex, info->width, info->height);
+		}
+		return base_tex;
+	}
+
 	const uint32_t width = gs_texture_get_width(target);
 	const uint32_t height = gs_texture_get_height(target);
-	if ((width == ovi->base_width) && (height == ovi->base_height))
+	gs_texture_t *texture = find_pyramid_source_texture(mix, base_tex, width, height);
+	const uint32_t src_width = gs_texture_get_width(texture);
+	const uint32_t src_height = gs_texture_get_height(texture);
+	if ((width == src_width) && (height == src_height))
 		return texture;
 
 	profile_start(render_output_texture_name);
 
-	gs_effect_t *effect = get_scale_effect(mix, width, height);
+	gs_effect_t *effect = get_scale_effect(mix, src_width, src_height, width, height);
 	gs_technique_t *tech = gs_effect_get_technique(effect, "Draw");
 
 	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
@@ -297,13 +343,13 @@ static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix
 
 	if (bres) {
 		struct vec2 base;
-		vec2_set(&base, (float)mix->ovi.base_width, (float)mix->ovi.base_height);
+		vec2_set(&base, (float)src_width, (float)src_height);
 		gs_effect_set_vec2(bres, &base);
 	}
 
 	if (bres_i) {
 		struct vec2 base_i;
-		vec2_set(&base_i, 1.0f / (float)mix->ovi.base_width, 1.0f / (float)mix->ovi.base_height);
+		vec2_set(&base_i, 1.0f / (float)src_width, 1.0f / (float)src_height);
 		gs_effect_set_vec2(bres_i, &base_i);
 	}
 
@@ -320,6 +366,8 @@ static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix
 	gs_technique_end(tech);
 	gs_enable_blending(true);
 	gs_enable_framebuffer_srgb(false);
+
+	mix->output_rendered_frame = obs->video.total_frames;
 
 	profile_end(render_output_texture_name);
 
