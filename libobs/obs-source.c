@@ -461,13 +461,11 @@ void obs_source_audio_output_capture_device_changed(obs_source_t *src, const cha
 		     "\nDeduplication logic is being applied to all monitored sources.",
 		     src->context.name);
 	} else {
-		if (src == audio->monitoring_duplicating_source) {
-			calldata_set_ptr(&cd, "source", NULL);
-			signal_handler_disconnect(src->context.signals, "activate",
-						  obs_source_audio_output_capture_device_activated, NULL);
-			signal_handler_signal(obs->signals, "deduplication_changed", &cd);
-			blog(LOG_INFO, "Deduplication logic stopped.");
-		}
+		calldata_set_ptr(&cd, "source", NULL);
+		calldata_set_ptr(&cd, "cleared_source", src);
+		signal_handler_disconnect(src->context.signals, "activate",
+					  obs_source_audio_output_capture_device_activated, NULL);
+		signal_handler_signal(obs->signals, "deduplication_changed", &cd);
 	}
 }
 
@@ -806,6 +804,9 @@ void obs_source_destroy(struct obs_source *source)
 
 	source_profiler_remove_source(source);
 
+	if (source->info.output_flags & OBS_SOURCE_DO_NOT_SELF_MONITOR)
+		obs_weak_source_addref(get_weak(source));
+
 	/* defer source destroy */
 	os_task_queue_queue_task(obs->destruction_task_thread, (os_task_t)obs_source_destroy_defer, source);
 }
@@ -881,6 +882,8 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	pthread_mutex_destroy(&source->async_mutex);
 	pthread_mutex_destroy(&source->media_actions_mutex);
 	obs_data_release(source->private_settings);
+	if (source->info.output_flags & OBS_SOURCE_DO_NOT_SELF_MONITOR)
+		obs_weak_source_release(get_weak(source));
 	obs_context_data_free(&source->context);
 
 	if (source->owns_info_id) {
@@ -3061,6 +3064,12 @@ enum gs_color_space obs_source_get_color_space(obs_source_t *source, size_t coun
 			return obs_source_get_color_space(source->filter_parent, count, preferred_spaces);
 	}
 
+	/* a filter that produces no video must not answer for the chain below it */
+	if (source->info.type == OBS_SOURCE_TYPE_FILTER && (source->info.output_flags & OBS_SOURCE_VIDEO) == 0) {
+		if (source->filter_target)
+			return obs_source_get_color_space(source->filter_target, count, preferred_spaces);
+	}
+
 	if (!source->context.data || !source->enabled) {
 		if (source->filter_target)
 			return obs_source_get_color_space(source->filter_target, count, preferred_spaces);
@@ -3755,8 +3764,11 @@ static void obs_source_preload_video_internal(obs_source_t *source, const struct
 		return;
 	if (destroying(source))
 		return;
-	if (!frame)
+	if (!frame) {
+		obs_source_frame_destroy(source->async_preload_frame);
+		source->async_preload_frame = NULL;
 		return;
+	}
 
 	if (preload_frame_changed(source, frame)) {
 		obs_source_frame_destroy(source->async_preload_frame);

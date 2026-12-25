@@ -1179,6 +1179,9 @@ void addMissingFilterFiles(obs_source_t *, obs_source_t *filter, void *data)
 
 void addMissingFiles(void *data, obs_source_t *source)
 {
+	if (!data)
+		return;
+
 	obs_missing_files_t *missing_files = static_cast<obs_missing_files_t *>(data);
 	obs_missing_files_t *source_missing_files = obs_source_get_missing_files(source);
 
@@ -1345,7 +1348,9 @@ void OBSBasic::LoadData(obs_data_t *data, SceneCollection &collection)
 
 	updateRemigrationMenuItem(collection.getCoordinateMode(), ui->actionRemigrateSceneCollection);
 
-	obs_missing_files_t *files = obs_missing_files_create();
+	obs_missing_files_t *files = nullptr;
+	if (!App()->IsMissingFilesCheckDisabled())
+		files = obs_missing_files_create();
 	obs_load_sources(sources, addMissingFiles, files);
 
 	if (resetVideo) {
@@ -1502,7 +1507,7 @@ retryScene:
 
 	LogScenes();
 
-	if (!App()->IsMissingFilesCheckDisabled()) {
+	if (files) {
 		ShowMissingFilesDialog(files);
 	}
 

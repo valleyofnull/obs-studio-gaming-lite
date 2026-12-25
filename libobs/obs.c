@@ -698,13 +698,6 @@ static int obs_init_video(struct obs_video_info *ovi)
 	video->video_frame_interval_ns = util_mul_div64(1000000000ULL, ovi->fps_den, ovi->fps_num);
 	video->video_half_frame_interval_ns = util_mul_div64(500000000ULL, ovi->fps_den, ovi->fps_num);
 
-	if (pthread_mutex_init(&video->task_mutex, NULL) < 0)
-		return OBS_VIDEO_FAIL;
-	if (pthread_mutex_init(&video->encoder_group_mutex, NULL) < 0)
-		return OBS_VIDEO_FAIL;
-	if (pthread_mutex_init(&video->mixes_mutex, NULL) < 0)
-		return OBS_VIDEO_FAIL;
-
 	/* Reset main canvas mix first so it remains first in the rendering order. */
 	if (!obs_canvas_reset_video_internal(obs->data.main_canvas, ovi))
 		return OBS_VIDEO_FAIL;
@@ -816,6 +809,8 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 
 		pthread_mutex_destroy(&video->gpu_encoder_mutex);
 		pthread_mutex_init_value(&video->gpu_encoder_mutex);
+		for (size_t i = 0; i < video->gpu_encoders.num; i++)
+			obs_weak_encoder_release(video->gpu_encoders.array[i]);
 		da_free(video->gpu_encoders);
 
 		video->gpu_encoder_active = 0;
@@ -840,20 +835,10 @@ static void obs_free_video(void)
 		blog(LOG_WARNING, "Number of remaining views: %ld", num_views);
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 
-	pthread_mutex_destroy(&obs->video.mixes_mutex);
-	pthread_mutex_init_value(&obs->video.mixes_mutex);
-
 	for (size_t i = 0; i < obs->video.ready_encoder_groups.num; i++) {
 		obs_weak_encoder_release(obs->video.ready_encoder_groups.array[i]);
 	}
 	da_free(obs->video.ready_encoder_groups);
-
-	pthread_mutex_destroy(&obs->video.encoder_group_mutex);
-	pthread_mutex_init_value(&obs->video.encoder_group_mutex);
-
-	pthread_mutex_destroy(&obs->video.task_mutex);
-	pthread_mutex_init_value(&obs->video.task_mutex);
-	deque_free(&obs->video.tasks);
 }
 
 static void obs_free_graphics(void)
@@ -886,20 +871,40 @@ static void obs_free_graphics(void)
 	}
 }
 
-void set_monitoring_duplication_source(void *param)
+static void set_monitoring_duplication_source(void *param)
 {
-	obs_source_t *src = param;
+	obs_weak_source_t *source = param;
 	struct obs_core_audio *audio = &obs->audio;
 
-	audio->monitoring_duplicating_source = src;
+	obs_weak_source_release(audio->monitoring_duplicating_source);
+	audio->monitoring_duplicating_source = source;
+}
+
+static void clear_monitoring_duplication_source(void *param)
+{
+	obs_weak_source_t *source = param;
+	struct obs_core_audio *audio = &obs->audio;
+
+	if (audio->monitoring_duplicating_source == source) {
+		obs_weak_source_release(audio->monitoring_duplicating_source);
+		audio->monitoring_duplicating_source = NULL;
+		blog(LOG_INFO, "Deduplication logic stopped.");
+	}
+
+	obs_weak_source_release(source);
 }
 
 static void apply_monitoring_deduplication(void *ignored, calldata_t *cd)
 {
 	UNUSED_PARAMETER(ignored);
 	obs_source_t *src = calldata_ptr(cd, "source");
+	obs_source_t *cleared_src = calldata_ptr(cd, "cleared_source");
+	obs_weak_source_t *weak = obs_source_get_weak_source(src ? src : cleared_src);
+	if (!weak)
+		return;
 
-	obs_queue_task(OBS_TASK_AUDIO, set_monitoring_duplication_source, src, false);
+	obs_task_t task = src ? set_monitoring_duplication_source : clear_monitoring_duplication_source;
+	obs_queue_task(OBS_TASK_AUDIO, task, weak, false);
 }
 
 static void set_audio_thread(void *unused);
@@ -923,7 +928,7 @@ static bool obs_init_audio(struct audio_output_info *ai)
 	audio->monitoring_device_id = bstrdup("default");
 	audio->monitoring_duplicating_source = NULL;
 
-	signal_handler_add(obs->signals, "void deduplication_changed(ptr source)");
+	signal_handler_add(obs->signals, "void deduplication_changed(ptr source, ptr cleared_source)");
 	signal_handler_connect(obs->signals, "deduplication_changed", apply_monitoring_deduplication, NULL);
 
 	errorcode = audio_output_open(&audio->audio, ai);
@@ -963,6 +968,13 @@ static void obs_free_audio(void)
 	monitoring_mix_destroy(audio->monitoring_mix);
 	audio->monitoring_mix = NULL;
 
+	while (audio->tasks.size) {
+		struct obs_task_info info;
+		deque_pop_front(&audio->tasks, &info, sizeof(info));
+		if (info.task == set_monitoring_duplication_source || info.task == clear_monitoring_duplication_source)
+			obs_weak_source_release(info.param);
+	}
+	obs_weak_source_release(audio->monitoring_duplicating_source);
 	deque_free(&audio->tasks);
 	pthread_mutex_destroy(&audio->task_mutex);
 	pthread_mutex_destroy(&audio->monitoring_mutex);
@@ -1239,6 +1251,14 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
 	pthread_mutex_init_value(&obs->video.encoder_group_mutex);
 	pthread_mutex_init_value(&obs->video.mixes_mutex);
 
+	/* These mutexes are used by threads that remain active during a video reset. */
+	if (pthread_mutex_init(&obs->video.task_mutex, NULL) != 0 ||
+	    pthread_mutex_init(&obs->video.encoder_group_mutex, NULL) != 0 ||
+	    pthread_mutex_init(&obs->video.mixes_mutex, NULL) != 0) {
+		blog(LOG_ERROR, "obs_startup: failed to create the video core mutexes");
+		return false;
+	}
+
 	obs->name_store_owned = !store;
 	obs->name_store = store ? store : profiler_name_store_create();
 	if (!obs->name_store) {
@@ -1445,8 +1465,12 @@ void obs_shutdown(void)
 	obs_free_audio();
 	obs_free_video();
 	os_task_queue_destroy(obs->destruction_task_thread);
+	deque_free(&obs->video.tasks);
 	obs_free_hotkeys();
 	obs_free_graphics();
+	pthread_mutex_destroy(&obs->video.mixes_mutex);
+	pthread_mutex_destroy(&obs->video.encoder_group_mutex);
+	pthread_mutex_destroy(&obs->video.task_mutex);
 	proc_handler_destroy(obs->procs);
 	signal_handler_destroy(obs->signals);
 	obs->procs = NULL;
@@ -3210,10 +3234,15 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 
 	if (!video->gpu_encoders.num)
 		success = init_gpu_encoding(video);
-	if (success)
-		da_push_back(video->gpu_encoders, &encoder);
-	else
+	if (success) {
+		obs_weak_encoder_t *weak = obs_encoder_get_weak_encoder(encoder);
+		if (weak)
+			da_push_back(video->gpu_encoders, &weak);
+		else
+			success = false;
+	} else {
 		free_gpu_encoding(video);
+	}
 
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	obs_leave_graphics();
@@ -3234,13 +3263,24 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	os_atomic_dec_long(&video->gpu_encoder_active);
 	video_output_dec_texture_encoders(video->video);
 
+	/* Acquire a second weak ref to use as the search key for da_erase_item.
+	 * The encoder struct is still alive here (the output holds a strong ref),
+	 * so get_weak_encoder is safe to call. */
+	obs_weak_encoder_t *weak = obs_encoder_get_weak_encoder(encoder);
+
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	da_erase_item(video->gpu_encoders, &encoder);
+	da_erase_item(video->gpu_encoders, &weak);
 	if (!video->gpu_encoders.num)
 		call_free = true;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 	os_event_wait(video->gpu_encode_inactive);
+
+	/* Release the weak ref taken in start_gpu_encode, then the search ref
+	 * taken above. Both must happen after os_event_wait so the GPU thread
+	 * can no longer dereference the stored control pointer. */
+	obs_weak_encoder_release(weak);
+	obs_weak_encoder_release(weak);
 
 	if (call_free) {
 		stop_gpu_encoding_thread(video);

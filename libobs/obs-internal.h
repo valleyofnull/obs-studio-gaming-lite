@@ -362,7 +362,7 @@ struct obs_core_video_mix {
 	pthread_mutex_t gpu_encoder_mutex;
 	struct deque gpu_encoder_queue;
 	struct deque gpu_encoder_avail_queue;
-	DARRAY(obs_encoder_t *) gpu_encoders;
+	DARRAY(obs_weak_encoder_t *) gpu_encoders;
 	os_sem_t *gpu_encode_semaphore;
 	os_event_t *gpu_encode_inactive;
 	pthread_t gpu_encode_thread;
@@ -463,7 +463,7 @@ struct obs_core_audio {
 	pthread_mutex_t task_mutex;
 	struct deque tasks;
 
-	struct obs_source *monitoring_duplicating_source;
+	struct obs_weak_source *monitoring_duplicating_source;
 	struct monitoring_mix_data *monitoring_mix;
 };
 
@@ -1400,6 +1400,9 @@ struct obs_encoder {
 	volatile bool active;
 	volatile bool paused;
 	bool initialized;
+
+	/* skipped by the gpu encode thread after a texture encode fails */
+	volatile bool gpu_encode_failed;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;
