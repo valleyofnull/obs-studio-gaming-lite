@@ -371,6 +371,7 @@ try {
 	UpdateRasterState();
 	UpdateZStencilState();
 	FlushOutputViews();
+	FlushShadersAndSamplers();
 	context->Draw(4, 0);
 
 	device_set_viewport(this, 0, 0, NV12_CX / 2, NV12_CY / 2);
@@ -380,12 +381,18 @@ try {
 	UpdateRasterState();
 	UpdateZStencilState();
 	FlushOutputViews();
+	FlushShadersAndSamplers();
 	context->Draw(4, 0);
 
 	device_load_pixelshader(this, nullptr);
 	device_load_vertexbuffer(this, nullptr);
 	device_load_vertexshader(this, nullptr);
 	device_set_render_target(this, nullptr, nullptr);
+	FlushOutputViews();
+	context->VSSetShader(nullptr, nullptr, 0);
+	context->IASetInputLayout(nullptr);
+	context->PSSetShader(nullptr, nullptr, 0);
+	ResetBoundState();
 
 	device_stage_texture(this, &nv12_stage, &nv12_y);
 
