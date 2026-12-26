@@ -534,16 +534,24 @@ static bool transfer_d3d11va_fast(struct mp_decode *d)
 		const size_t row_bytes = (size_t)w * bpp;
 		const uint8_t *src_y = (const uint8_t *)mapped.pData;
 		uint8_t *dst_y = d->sw_frame->data[0];
-		for (uint32_t y = 0; y < h; y++) {
-			copy_wc_row(dst_y + (size_t)y * d->sw_frame->linesize[0],
-				    src_y + (size_t)y * mapped.RowPitch, row_bytes);
+		if ((size_t)mapped.RowPitch == row_bytes && (size_t)d->sw_frame->linesize[0] == row_bytes) {
+			copy_wc_row(dst_y, src_y, (size_t)h * row_bytes);
+		} else {
+			for (uint32_t y = 0; y < h; y++) {
+				copy_wc_row(dst_y + (size_t)y * d->sw_frame->linesize[0],
+					    src_y + (size_t)y * mapped.RowPitch, row_bytes);
+			}
 		}
 		const uint8_t *src_uv = src_y + (size_t)src_desc.Height * mapped.RowPitch;
 		uint8_t *dst_uv = d->sw_frame->data[1];
 		const uint32_t uv_h = h / 2;
-		for (uint32_t y = 0; y < uv_h; y++) {
-			copy_wc_row(dst_uv + (size_t)y * d->sw_frame->linesize[1],
-				    src_uv + (size_t)y * mapped.RowPitch, row_bytes);
+		if ((size_t)mapped.RowPitch == row_bytes && (size_t)d->sw_frame->linesize[1] == row_bytes) {
+			copy_wc_row(dst_uv, src_uv, (size_t)uv_h * row_bytes);
+		} else {
+			for (uint32_t y = 0; y < uv_h; y++) {
+				copy_wc_row(dst_uv + (size_t)y * d->sw_frame->linesize[1],
+					    src_uv + (size_t)y * mapped.RowPitch, row_bytes);
+			}
 		}
 		ID3D11DeviceContext_Unmap(d3d11_ctx->device_context, (ID3D11Resource *)stage_tex, 0);
 	}
@@ -554,6 +562,10 @@ static bool transfer_d3d11va_fast(struct mp_decode *d)
 	if (FAILED(hr))
 		return false;
 
+	/* Clear prior side_data before av_frame_copy_props() on reused sw_frame */
+	while (d->sw_frame->nb_side_data > 0) {
+		av_frame_remove_side_data(d->sw_frame, d->sw_frame->side_data[0]->type);
+	}
 	if (av_frame_copy_props(d->sw_frame, d->hw_frame) < 0)
 		return false;
 

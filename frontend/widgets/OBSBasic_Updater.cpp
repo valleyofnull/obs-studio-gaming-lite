@@ -21,9 +21,6 @@
 
 #include <dialogs/OBSWhatsNew.hpp>
 
-#ifdef _WIN32
-#include <utility/AutoUpdateThread.hpp>
-#endif
 #ifdef ENABLE_SPARKLE_UPDATER
 #include <utility/MacUpdateThread.hpp>
 #include <utility/OBSSparkle.hpp>
@@ -37,10 +34,6 @@
 #include <browser-panel.hpp>
 #endif
 #include <qt-wrappers.hpp>
-
-#ifdef _WIN32
-#define UPDATE_CHECK_INTERVAL (60 * 60 * 24 * 4) /* 4 days */
-#endif
 
 struct QCef;
 struct QCefCookieManager;

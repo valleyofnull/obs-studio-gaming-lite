@@ -119,10 +119,7 @@ void OBSBasic::CreateFiltersWindow(obs_source_t *source)
 
 void OBSBasic::updateCheckFinished()
 {
-	if (ui->actionCheckForUpdates)
-		ui->actionCheckForUpdates->setEnabled(false);
-	if (ui->actionRepair)
-		ui->actionRepair->setEnabled(false);
+	/* Updater permanently disabled in this fork */
 }
 
 void OBSBasic::ResetUI()

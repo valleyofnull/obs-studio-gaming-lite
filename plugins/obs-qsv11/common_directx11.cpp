@@ -14,6 +14,8 @@ IDXGIAdapter *g_pAdapter = nullptr;
 struct QsvSharedTex {
 	ComPtr<ID3D11Texture2D> tex;
 	ComPtr<IDXGIKeyedMutex> km;
+	UINT width;
+	UINT height;
 };
 
 static std::mutex g_d3d11CtxMutex;
@@ -483,8 +485,13 @@ mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key,
 			return MFX_ERR_INVALID_HANDLE;
 		}
 
+		D3D11_TEXTURE2D_DESC desc = {0};
+		input_tex->GetDesc(&desc);
 		input_tex->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-		it = g_sharedTexCache.emplace(ptex->handle, QsvSharedTex{std::move(input_tex), std::move(km)}).first;
+		it = g_sharedTexCache
+			     .emplace(ptex->handle, QsvSharedTex{std::move(input_tex), std::move(km), desc.Width,
+								 desc.Height})
+			     .first;
 	}
 
 	ID3D11Texture2D *input_tex = it->second.tex;
@@ -492,9 +499,7 @@ mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key,
 
 	km->AcquireSync(lock_key, INFINITE);
 
-	D3D11_TEXTURE2D_DESC desc = {0};
-	input_tex->GetDesc(&desc);
-	D3D11_BOX SrcBox = {0, 0, 0, desc.Width, desc.Height, 1};
+	D3D11_BOX SrcBox = {0, 0, 0, it->second.width, it->second.height, 1};
 	g_pD3D11Ctx->CopySubresourceRegion(pSurface, 0, 0, 0, 0, input_tex, 0, &SrcBox);
 
 	km->ReleaseSync(*next_key);
