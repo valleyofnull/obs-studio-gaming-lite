@@ -289,6 +289,7 @@ struct obs_view {
 
 extern bool obs_view_init(struct obs_view *view, enum view_type type);
 extern void obs_view_free(struct obs_view *view);
+extern bool obs_view_has_opaque_fullscreen_base(struct obs_view *view, uint32_t base_w, uint32_t base_h);
 
 /* ------------------------------------------------------------------------- */
 /* displays */
@@ -379,6 +380,7 @@ struct obs_core_video_mix {
 
 	bool gpu_conversion;
 	bool fused_nv12_scale;
+	bool fused_nv12_bicubic;
 	const char *conversion_techs[NUM_CHANNELS];
 	gs_technique_t *conversion_tech_ptrs[NUM_CHANNELS];
 	bool conversion_needed;
@@ -429,6 +431,8 @@ struct obs_core_video {
 	gs_eparam_t *conv_param_height_d2;
 	gs_eparam_t *conv_param_width_x2_i;
 	gs_eparam_t *conv_param_height_x2_i;
+	gs_eparam_t *conv_param_src_dimension;
+	gs_eparam_t *conv_param_src_dimension_i;
 	gs_eparam_t *conv_param_color_vec0;
 	gs_eparam_t *conv_param_color_vec1;
 	gs_eparam_t *conv_param_color_vec2;

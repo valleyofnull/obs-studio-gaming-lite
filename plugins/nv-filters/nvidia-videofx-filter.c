@@ -38,6 +38,7 @@
 #define S_MAX_AI_FPS_DEFAULT 0
 #define S_IDLE_UNLOAD_SEC "idle_unload_sec"
 #define S_IDLE_UNLOAD_DEFAULT 15
+#define S_ASYNC_DOUBLE_BUFFER "async_double_buffer"
 
 #define MT_ obs_module_text
 #define TEXT_MODE MT_("Nvvfx.Method.Greenscreen.Mode")
@@ -135,6 +136,7 @@ struct nvvfx_data {
 	uint32_t pending_ai_max_height;
 	int pending_max_ai_fps;
 	int pending_idle_unload_sec;
+	bool pending_async_double_buffer;
 
 	/* RTX SDK vars */
 	NvVFX_Handle handle;
@@ -143,7 +145,7 @@ struct nvvfx_data {
 	NvCVImage *src_img;         // D3D11 wrapper for render_unorm texture
 	NvCVImage *BGR_src_img;     // src img in BGR on GPU (proc_width x proc_height)
 	NvCVImage *A_dst_img;       // mask img on GPU (proc_width x proc_height)
-	NvCVImage *dst_img;         // D3D11 wrapper for alpha_texture
+	NvCVImage *dst_img[2];      // Ping-pong D3D11 wrappers for alpha_texture[2]
 	NvCVImage *transfer_tmp;    // persistent temp buffer for NvCVImage_Transfer (zero per-frame cudaMalloc)
 	unsigned int version;
 	NvVFX_StateObjectHandle stateObjectHandle;
@@ -152,14 +154,18 @@ struct nvvfx_data {
 
 	/* alpha mask / blur effect */
 	gs_effect_t *effect;
-	gs_texrender_t *render;       // native resolution (width x height)
-	gs_texrender_t *render_unorm; // AI input resolution (proc_width x proc_height)
-	gs_texture_t *alpha_texture;  // AI mask texture (proc_width x proc_height)
-	uint32_t width;               // native source width
-	uint32_t height;              // native source height
-	uint32_t proc_width;          // AI processing width
-	uint32_t proc_height;         // AI processing height
-	uint32_t ai_max_height;       // 0 = Native, 720, 540, 360, 288
+	gs_texrender_t *render;         // native resolution (width x height)
+	gs_texrender_t *render_unorm;   // AI input resolution (proc_width x proc_height)
+	gs_texture_t *alpha_texture[2]; // Ping-pong AI mask textures (proc_width x proc_height)
+	int read_buf_idx;               // Texture slot sampled by D3D11 composite this frame
+	int write_buf_idx;              // Texture slot written asynchronously by CUDA
+	bool pending_ai_buf;            // True when write_buf_idx holds a newly queued async AI output
+	bool async_double_buffer;       // Non-blocking ping-pong mode (0 ms render-thread CUDA stall)
+	uint32_t width;                 // native source width
+	uint32_t height;                // native source height
+	uint32_t proc_width;            // AI processing width
+	uint32_t proc_height;           // AI processing height
+	uint32_t ai_max_height;         // 0 = Native, 720, 540, 360, 288
 	enum gs_color_space space;
 	gs_eparam_t *mask_param;
 	gs_eparam_t *image_param;
@@ -179,9 +185,9 @@ struct nvvfx_data {
 	float strength;              // from 0 to 1, default = 0.5
 	NvCVImage *blur_BGR_dst_img; // dst img of blur FX (BGR, chunky, u8)
 	NvCVImage *RGBA_dst_img;     // lazy fallback tmp img only if direct transfer unsupported
-	NvCVImage *blur_dst_img;     // D3D11 wrapper for blur_texture (RGBA, chunky, u8)
+	NvCVImage *blur_dst_img[2];  // Ping-pong D3D11 wrappers for blur_texture[2]
 	bool blur_direct_transfer_failed;
-	gs_texture_t *blur_texture;
+	gs_texture_t *blur_texture[2];
 	gs_eparam_t *blur_param;
 };
 /* clang-format on */
@@ -273,13 +279,15 @@ static void release_vfx_images(struct nvvfx_data *filter)
 			NvCVImage_Destroy(filter->src_img);
 			filter->src_img = NULL;
 		}
-		if (filter->dst_img) {
-			NvCVImage_Destroy(filter->dst_img);
-			filter->dst_img = NULL;
-		}
-		if (filter->blur_dst_img) {
-			NvCVImage_Destroy(filter->blur_dst_img);
-			filter->blur_dst_img = NULL;
+		for (int i = 0; i < 2; i++) {
+			if (filter->dst_img[i]) {
+				NvCVImage_Destroy(filter->dst_img[i]);
+				filter->dst_img[i] = NULL;
+			}
+			if (filter->blur_dst_img[i]) {
+				NvCVImage_Destroy(filter->blur_dst_img[i]);
+				filter->blur_dst_img[i] = NULL;
+			}
 		}
 
 		/* 2. Destroy GPU-allocated NvCVImages */
@@ -306,13 +314,15 @@ static void release_vfx_images(struct nvvfx_data *filter)
 	}
 
 	/* 3. Now safe to destroy underlying D3D11 textures and texrenders */
-	if (filter->alpha_texture) {
-		gs_texture_destroy(filter->alpha_texture);
-		filter->alpha_texture = NULL;
-	}
-	if (filter->blur_texture) {
-		gs_texture_destroy(filter->blur_texture);
-		filter->blur_texture = NULL;
+	for (int i = 0; i < 2; i++) {
+		if (filter->alpha_texture[i]) {
+			gs_texture_destroy(filter->alpha_texture[i]);
+			filter->alpha_texture[i] = NULL;
+		}
+		if (filter->blur_texture[i]) {
+			gs_texture_destroy(filter->blur_texture[i]);
+			filter->blur_texture[i] = NULL;
+		}
 	}
 	if (filter->render) {
 		gs_texrender_destroy(filter->render);
@@ -327,6 +337,9 @@ static void release_vfx_images(struct nvvfx_data *filter)
 	filter->initial_render = false;
 	filter->has_valid_render = false;
 	filter->has_valid_mask = false;
+	filter->read_buf_idx = 0;
+	filter->write_buf_idx = 0;
+	filter->pending_ai_buf = false;
 }
 
 static void release_vfx_handles(struct nvvfx_data *filter)
@@ -436,6 +449,8 @@ static void nvvfx_filter_update(void *data, obs_data_t *settings)
 	if (idle_sec < 0)
 		idle_sec = 0;
 
+	const bool async_db = obs_data_get_bool(settings, S_ASYNC_DOUBLE_BUFFER);
+
 	if (filter->settings_mutex_init)
 		pthread_mutex_lock(&filter->settings_mutex);
 
@@ -446,6 +461,7 @@ static void nvvfx_filter_update(void *data, obs_data_t *settings)
 	filter->pending_ai_max_height = (uint32_t)ai_max_h;
 	filter->pending_max_ai_fps = max_fps;
 	filter->pending_idle_unload_sec = idle_sec;
+	filter->pending_async_double_buffer = async_db;
 	filter->settings_dirty = true;
 
 	if (filter->settings_mutex_init)
@@ -603,6 +619,7 @@ static void *nvvfx_filter_create(obs_data_t *settings, obs_source_t *context, en
 	filter->processing_interval = 1;
 	filter->processing_counter = 0;
 	filter->idle_unload_sec = S_IDLE_UNLOAD_DEFAULT;
+	filter->async_double_buffer = true;
 	filter->processed_frame = true;
 	os_atomic_set_bool(&filter->processing_stop, false);
 
@@ -681,28 +698,32 @@ static bool create_alpha_texture(struct nvvfx_data *filter)
 	const uint32_t width = filter->proc_width;
 	const uint32_t height = filter->proc_height;
 
-	filter->alpha_texture = gs_texture_create(width, height, GS_A8, 1, NULL, 0);
-	if (!filter->alpha_texture) {
-		error("Alpha texture couldn't be created");
-		return false;
-	}
-	struct ID3D11Texture2D *d11texture = (struct ID3D11Texture2D *)gs_texture_get_obj(filter->alpha_texture);
-	if (!d11texture) {
-		error("Alpha ID3D11Texture2D couldn't be retrieved");
-		return false;
-	}
+	for (int i = 0; i < 2; i++) {
+		filter->alpha_texture[i] = gs_texture_create(width, height, GS_A8, 1, NULL, GS_NO_RAM_BACKUP);
+		if (!filter->alpha_texture[i]) {
+			error("Alpha texture %d couldn't be created", i);
+			return false;
+		}
+		struct ID3D11Texture2D *d11texture =
+			(struct ID3D11Texture2D *)gs_texture_get_obj(filter->alpha_texture[i]);
+		if (!d11texture) {
+			error("Alpha ID3D11Texture2D %d couldn't be retrieved", i);
+			return false;
+		}
 
-	/* Create empty 0x0 wrapper descriptor (no throwaway GPU alloc before InitFromD3D11Texture) */
-	vfxErr = NvCVImage_Create(0, 0, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1, &filter->dst_img);
-	if (vfxErr != NVCV_SUCCESS) {
-		error("Error creating dst NvCVImage; error %i: %s", vfxErr, NvCV_GetErrorStringFromCode(vfxErr));
-		return false;
-	}
-	vfxErr = NvCVImage_InitFromD3D11Texture(filter->dst_img, d11texture);
-	if (vfxErr != NVCV_SUCCESS) {
-		error("Error passing dst ID3D11Texture to img; error %i: %s", vfxErr,
-		      NvCV_GetErrorStringFromCode(vfxErr));
-		return false;
+		/* Create empty 0x0 wrapper descriptor (no throwaway GPU alloc before InitFromD3D11Texture) */
+		vfxErr = NvCVImage_Create(0, 0, NVCV_A, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1, &filter->dst_img[i]);
+		if (vfxErr != NVCV_SUCCESS) {
+			error("Error creating dst NvCVImage %d; error %i: %s", i, vfxErr,
+			      NvCV_GetErrorStringFromCode(vfxErr));
+			return false;
+		}
+		vfxErr = NvCVImage_InitFromD3D11Texture(filter->dst_img[i], d11texture);
+		if (vfxErr != NVCV_SUCCESS) {
+			error("Error passing dst ID3D11Texture %d to img; error %i: %s", i, vfxErr,
+			      NvCV_GetErrorStringFromCode(vfxErr));
+			return false;
+		}
 	}
 
 	return true;
@@ -714,28 +735,32 @@ static bool create_blur_texture(struct nvvfx_data *filter)
 	const uint32_t width = filter->proc_width;
 	const uint32_t height = filter->proc_height;
 
-	filter->blur_texture = gs_texture_create(width, height, GS_RGBA_UNORM, 1, NULL, 0);
-	if (!filter->blur_texture) {
-		error("Blur texture couldn't be created");
-		return false;
-	}
-	struct ID3D11Texture2D *d11texture = (struct ID3D11Texture2D *)gs_texture_get_obj(filter->blur_texture);
-	if (!d11texture) {
-		error("Blur ID3D11Texture2D couldn't be retrieved");
-		return false;
-	}
+	for (int i = 0; i < 2; i++) {
+		filter->blur_texture[i] = gs_texture_create(width, height, GS_RGBA_UNORM, 1, NULL, GS_NO_RAM_BACKUP);
+		if (!filter->blur_texture[i]) {
+			error("Blur texture %d couldn't be created", i);
+			return false;
+		}
+		struct ID3D11Texture2D *d11texture =
+			(struct ID3D11Texture2D *)gs_texture_get_obj(filter->blur_texture[i]);
+		if (!d11texture) {
+			error("Blur ID3D11Texture2D %d couldn't be retrieved", i);
+			return false;
+		}
 
-	/* Create empty 0x0 wrapper descriptor (no throwaway GPU alloc before InitFromD3D11Texture) */
-	vfxErr = NvCVImage_Create(0, 0, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1, &filter->blur_dst_img);
-	if (vfxErr != NVCV_SUCCESS) {
-		error("Error creating blur dst NvCVImage; error %i: %s", vfxErr, NvCV_GetErrorStringFromCode(vfxErr));
-		return false;
-	}
-	vfxErr = NvCVImage_InitFromD3D11Texture(filter->blur_dst_img, d11texture);
-	if (vfxErr != NVCV_SUCCESS) {
-		error("Error passing blur dst ID3D11Texture to img; error %i: %s", vfxErr,
-		      NvCV_GetErrorStringFromCode(vfxErr));
-		return false;
+		/* Create empty 0x0 wrapper descriptor (no throwaway GPU alloc before InitFromD3D11Texture) */
+		vfxErr = NvCVImage_Create(0, 0, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1, &filter->blur_dst_img[i]);
+		if (vfxErr != NVCV_SUCCESS) {
+			error("Error creating blur dst NvCVImage %d; error %i: %s", i, vfxErr,
+			      NvCV_GetErrorStringFromCode(vfxErr));
+			return false;
+		}
+		vfxErr = NvCVImage_InitFromD3D11Texture(filter->blur_dst_img[i], d11texture);
+		if (vfxErr != NVCV_SUCCESS) {
+			error("Error passing blur dst ID3D11Texture %d to img; error %i: %s", i, vfxErr,
+			      NvCV_GetErrorStringFromCode(vfxErr));
+			return false;
+		}
 	}
 
 	return true;
@@ -905,12 +930,14 @@ fail:
 // video processing functions //
 enum nvvfx_run_mode { SYNC = 0, ASYNC = 1 };
 
-static bool process_texture(struct nvvfx_data *filter)
+static bool process_texture(struct nvvfx_data *filter, int buf_idx)
 {
 	const enum nvvfx_fx_id id = filter->filter_id;
 	CUstream process_stream = filter->stream;
 	NvCV_Status vfxErr;
 	NvCV_Status unmapErr;
+	NvCVImage *dst_alpha_img = filter->dst_img[buf_idx];
+	NvCVImage *dst_blur_img = filter->blur_dst_img[buf_idx];
 
 	/* 1. Map src img holding render_unorm texture, convert to BGR, ALWAYS unmap. */
 	vfxErr = NvCVImage_MapResource(filter->src_img, process_stream);
@@ -967,16 +994,16 @@ static bool process_texture(struct nvvfx_data *filter)
 		}
 
 		/* Map dst alpha texture, transfer mask, ALWAYS unmap */
-		vfxErr = NvCVImage_MapResource(filter->dst_img, process_stream);
+		vfxErr = NvCVImage_MapResource(dst_alpha_img, process_stream);
 		if (vfxErr != NVCV_SUCCESS) {
 			error("Error mapping resource for dst texture; error %i: %s", vfxErr,
 			      NvCV_GetErrorStringFromCode(vfxErr));
 			goto fail;
 		}
 
-		vfxErr = NvCVImage_Transfer(filter->A_dst_img, filter->dst_img, 1.0f, process_stream,
+		vfxErr = NvCVImage_Transfer(filter->A_dst_img, dst_alpha_img, 1.0f, process_stream,
 					    filter->transfer_tmp);
-		unmapErr = NvCVImage_UnmapResource(filter->dst_img, process_stream);
+		unmapErr = NvCVImage_UnmapResource(dst_alpha_img, process_stream);
 		if (vfxErr != NVCV_SUCCESS) {
 			error("Error transferring mask to alpha texture; error %i: %s", vfxErr,
 			      NvCV_GetErrorStringFromCode(vfxErr));
@@ -1004,16 +1031,16 @@ static bool process_texture(struct nvvfx_data *filter)
 		/* Prefer direct BGR -> D3D11 RGBA transfer (saves ~8.3 MB VRAM at 1080p);
 		 * lazily fall back to RGBA_dst_img intermediate if unsupported on this SDK. */
 		if (!filter->blur_direct_transfer_failed) {
-			vfxErr = NvCVImage_MapResource(filter->blur_dst_img, process_stream);
+			vfxErr = NvCVImage_MapResource(dst_blur_img, process_stream);
 			if (vfxErr != NVCV_SUCCESS) {
 				error("Error mapping resource for blur dst texture; error %i: %s", vfxErr,
 				      NvCV_GetErrorStringFromCode(vfxErr));
 				goto fail;
 			}
 
-			vfxErr = NvCVImage_Transfer(filter->blur_BGR_dst_img, filter->blur_dst_img, 1.0f,
-						    process_stream, filter->transfer_tmp);
-			unmapErr = NvCVImage_UnmapResource(filter->blur_dst_img, process_stream);
+			vfxErr = NvCVImage_Transfer(filter->blur_BGR_dst_img, dst_blur_img, 1.0f, process_stream,
+						    filter->transfer_tmp);
+			unmapErr = NvCVImage_UnmapResource(dst_blur_img, process_stream);
 			if (unmapErr != NVCV_SUCCESS) {
 				error("Error unmapping resource for blur dst texture; error %i: %s", unmapErr,
 				      NvCV_GetErrorStringFromCode(unmapErr));
@@ -1046,16 +1073,16 @@ static bool process_texture(struct nvvfx_data *filter)
 				goto fail;
 			}
 
-			vfxErr = NvCVImage_MapResource(filter->blur_dst_img, process_stream);
+			vfxErr = NvCVImage_MapResource(dst_blur_img, process_stream);
 			if (vfxErr != NVCV_SUCCESS) {
 				error("Error mapping resource for blur dst texture; error %i: %s", vfxErr,
 				      NvCV_GetErrorStringFromCode(vfxErr));
 				goto fail;
 			}
 
-			vfxErr = NvCVImage_Transfer(filter->RGBA_dst_img, filter->blur_dst_img, 1.0f, process_stream,
+			vfxErr = NvCVImage_Transfer(filter->RGBA_dst_img, dst_blur_img, 1.0f, process_stream,
 						    filter->transfer_tmp);
-			unmapErr = NvCVImage_UnmapResource(filter->blur_dst_img, process_stream);
+			unmapErr = NvCVImage_UnmapResource(dst_blur_img, process_stream);
 			if (vfxErr != NVCV_SUCCESS) {
 				error("Error transferring RGBA blur to blur texture; error %i: %s", vfxErr,
 				      NvCV_GetErrorStringFromCode(vfxErr));
@@ -1101,6 +1128,7 @@ static void apply_pending_settings(struct nvvfx_data *filter)
 	const uint32_t ai_max_height = filter->pending_ai_max_height;
 	const int max_ai_fps = filter->pending_max_ai_fps;
 	const int idle_unload_sec = filter->pending_idle_unload_sec;
+	const bool async_db = filter->pending_async_double_buffer;
 	filter->settings_dirty = false;
 	filter->pending_reset_state = false;
 	pthread_mutex_unlock(&filter->settings_mutex);
@@ -1115,6 +1143,7 @@ static void apply_pending_settings(struct nvvfx_data *filter)
 	filter->processing_interval = interval < 1 ? 1 : interval;
 	filter->max_ai_fps = max_ai_fps;
 	filter->idle_unload_sec = idle_unload_sec;
+	filter->async_double_buffer = async_db;
 
 	if (filter->filter_id == S_FX_AIGS || filter->filter_id == S_FX_BG_BLUR) {
 		if (filter->mode != mode) {
@@ -1324,9 +1353,10 @@ static void draw_greenscreen_blur(struct nvvfx_data *filter, bool has_blur)
 	const bool previous_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 
-	gs_effect_set_texture(filter->mask_param, filter->alpha_texture);
+	const int read_idx = filter->read_buf_idx;
+	gs_effect_set_texture(filter->mask_param, filter->alpha_texture[read_idx]);
 	if (has_blur) {
-		gs_effect_set_texture_srgb(filter->blur_param, filter->blur_texture);
+		gs_effect_set_texture_srgb(filter->blur_param, filter->blur_texture[read_idx]);
 	} else {
 		gs_effect_set_float(filter->threshold_param, filter->threshold < 0.95f ? filter->threshold : 0.95f);
 	}
@@ -1472,6 +1502,14 @@ static void nvvfx_filter_render(void *data, gs_effect_t *effect, bool has_blur)
 		return;
 	}
 
+	/* Promote previously queued async ping-pong AI output so D3D11 samples a
+	 * completed mask/blur texture with zero pipeline stall while CUDA computes the next. */
+	if (filter->pending_ai_buf) {
+		filter->read_buf_idx = filter->write_buf_idx;
+		filter->pending_ai_buf = false;
+		filter->has_valid_mask = true;
+	}
+
 	/* 2. Decide whether AI inference should run on this frame */
 	bool run_ai = false;
 	const uint64_t now_ns = os_gettime_ns();
@@ -1591,8 +1629,16 @@ static void nvvfx_filter_render(void *data, gs_effect_t *effect, bool has_blur)
 			filter->initial_render = true;
 		}
 
-		if (process_texture(filter)) {
-			filter->has_valid_mask = true;
+		const int dst_idx = (filter->async_double_buffer && filter->has_valid_mask) ? (1 - filter->read_buf_idx) : 0;
+		if (process_texture(filter, dst_idx)) {
+			if (filter->async_double_buffer && filter->has_valid_mask) {
+				filter->write_buf_idx = dst_idx;
+				filter->pending_ai_buf = true;
+			} else {
+				filter->read_buf_idx = dst_idx;
+				filter->has_valid_mask = true;
+				filter->pending_ai_buf = false;
+			}
 			filter->last_ai_run_ns = now_ns;
 			filter->processed_frame_seq = cur_seq;
 			filter->cuda_reset_count = 0;
@@ -1699,6 +1745,9 @@ static obs_properties_t *nvvfx_filter_properties(void *data)
 	obs_property_list_add_int(idle_prop, TEXT_IDLE_UNLOAD_60, 60);
 	obs_property_set_long_description(idle_prop, TEXT_IDLE_UNLOAD_HINT);
 
+	obs_properties_add_bool(props, S_ASYNC_DOUBLE_BUFFER,
+				"Async Double-Buffer (Zero Render Thread Stall)");
+
 	unsigned int version = get_lib_version();
 	if (version && version < MIN_VFX_SDK_VERSION) {
 		obs_property_t *warning = obs_properties_add_text(props, "deprecation", NULL, OBS_TEXT_INFO);
@@ -1718,6 +1767,7 @@ static void nvvfx_filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_AI_MAX_HEIGHT, S_AI_MAX_HEIGHT_DEFAULT);
 	obs_data_set_default_int(settings, S_MAX_AI_FPS, S_MAX_AI_FPS_DEFAULT);
 	obs_data_set_default_int(settings, S_IDLE_UNLOAD_SEC, S_IDLE_UNLOAD_DEFAULT);
+	obs_data_set_default_bool(settings, S_ASYNC_DOUBLE_BUFFER, true);
 }
 
 static bool nvvfx_file_exists(const char *sdk_path, const char *filename)

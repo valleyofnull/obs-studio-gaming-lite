@@ -3417,6 +3417,37 @@ extern "C" EXPORT gs_texture_t *device_texture_wrap_obj(gs_device_t *device, voi
 	return texture;
 }
 
+extern "C" EXPORT bool device_texture_set_subimage(gs_device_t *device, gs_texture_t *tex, const uint8_t *data,
+						   uint32_t linesize, uint32_t x, uint32_t y, uint32_t width,
+						   uint32_t height)
+{
+	if (!device || !tex || !data || tex->type != GS_TEXTURE_2D || !width || !height)
+		return false;
+
+	gs_texture_2d *tex2d = static_cast<gs_texture_2d *>(tex);
+	if (tex2d->isDynamic || gs_is_compressed_format(tex2d->format))
+		return false;
+	if (x >= tex2d->width || y >= tex2d->height || width > tex2d->width - x || height > tex2d->height - y)
+		return false;
+
+	const uint32_t bpp = gs_get_format_bpp(tex2d->format);
+	if (bpp < 8 || (bpp & 7) != 0)
+		return false;
+
+	const uint32_t bytes_per_pixel = bpp / 8;
+	D3D11_BOX box;
+	box.left = x;
+	box.top = y;
+	box.front = 0;
+	box.right = x + width;
+	box.bottom = y + height;
+	box.back = 1;
+
+	const uint8_t *src = data + (size_t)y * (size_t)linesize + (size_t)x * (size_t)bytes_per_pixel;
+	device->context->UpdateSubresource(tex2d->texture, 0, &box, src, linesize, 0);
+	return true;
+}
+
 int device_texture_acquire_sync(gs_texture_t *tex, uint64_t key, uint32_t ms)
 {
 	gs_texture_2d *tex2d = reinterpret_cast<gs_texture_2d *>(tex);

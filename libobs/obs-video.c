@@ -184,11 +184,22 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 	vec4_set(&clear_color, 0.0f, 0.0f, 0.0f, 0.0f);
 
 	gs_set_render_target_with_color_space(video->render_texture, NULL, video->render_space);
-	gs_clear(GS_CLEAR_COLOR, &clear_color, 1.0f, 0);
 
-	set_render_size(base_width, base_height);
+	size_t reuse_idx;
+	const bool will_reuse = can_reuse_mix_texture(video, &reuse_idx);
 
 	pthread_mutex_lock(&obs->data.draw_callbacks_mutex);
+	const bool has_draw_cbs = obs->data.draw_callbacks.num > 0;
+
+	/* Skip full-canvas GPU clear when a guaranteed-opaque fullscreen base source
+	 * (e.g. active game_capture/monitor_capture) overwrites 100% of pixels cleanly. */
+	const bool skip_clear =
+		!will_reuse && !has_draw_cbs && obs_view_has_opaque_fullscreen_base(video->view, base_width, base_height);
+	if (!skip_clear) {
+		gs_clear(GS_CLEAR_COLOR, &clear_color, 1.0f, 0);
+	}
+
+	set_render_size(base_width, base_height);
 
 	for (size_t i = obs->data.draw_callbacks.num; i > 0; i--) {
 		struct draw_callback *const callback = obs->data.draw_callbacks.array + (i - 1);
@@ -198,8 +209,7 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 
 	/* In some cases we can reuse a previous mix's texture and save re-rendering everything */
-	size_t reuse_idx;
-	if (can_reuse_mix_texture(video, &reuse_idx))
+	if (will_reuse)
 		draw_mix_texture(reuse_idx);
 	else
 		obs_view_render(video->view);
@@ -426,7 +436,20 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 	if (convert_textures[0]) {
 		const float hdr_nominal_peak_level = obs->video.hdr_nominal_peak_level;
 		const float multiplier = obs_get_video_sdr_white_level() / 10000.f;
-		gs_effect_set_texture(image, texture);
+		if (video->fused_nv12_bicubic) {
+			const uint32_t src_w = gs_texture_get_width(texture);
+			const uint32_t src_h = gs_texture_get_height(texture);
+			struct vec2 src_dim, src_dim_i;
+			vec2_set(&src_dim, (float)src_w, (float)src_h);
+			vec2_set(&src_dim_i, 1.0f / (float)src_w, 1.0f / (float)src_h);
+			if (core->conv_param_src_dimension)
+				gs_effect_set_vec2(core->conv_param_src_dimension, &src_dim);
+			if (core->conv_param_src_dimension_i)
+				gs_effect_set_vec2(core->conv_param_src_dimension_i, &src_dim_i);
+			gs_effect_set_texture_srgb(image, texture);
+		} else {
+			gs_effect_set_texture(image, texture);
+		}
 		gs_effect_set_vec4(color_vec0, &vec0);
 		gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
 		gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);

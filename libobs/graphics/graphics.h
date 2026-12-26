@@ -605,6 +605,8 @@ EXPORT void gs_viewport_push(void);
 EXPORT void gs_viewport_pop(void);
 
 EXPORT void gs_texture_set_image(gs_texture_t *tex, const uint8_t *data, uint32_t linesize, bool invert);
+EXPORT bool gs_texture_set_subimage(gs_texture_t *tex, const uint8_t *data, uint32_t linesize, uint32_t x, uint32_t y,
+				    uint32_t width, uint32_t height);
 EXPORT void gs_cubetexture_set_image(gs_texture_t *cubetex, uint32_t side, const void *data, uint32_t linesize,
 				     bool invert);
 
