@@ -119,8 +119,10 @@ void OBSBasic::CreateFiltersWindow(obs_source_t *source)
 
 void OBSBasic::updateCheckFinished()
 {
-	ui->actionCheckForUpdates->setEnabled(true);
-	ui->actionRepair->setEnabled(true);
+	if (ui->actionCheckForUpdates)
+		ui->actionCheckForUpdates->setEnabled(false);
+	if (ui->actionRepair)
+		ui->actionRepair->setEnabled(false);
 }
 
 void OBSBasic::ResetUI()
@@ -378,22 +380,12 @@ void OBSBasic::on_actionUploadLastCrashLog_triggered()
 
 void OBSBasic::on_actionCheckForUpdates_triggered()
 {
-	CheckForUpdates(true);
+	/* Updater permanently disabled in this fork */
 }
 
 void OBSBasic::on_actionRepair_triggered()
 {
-#if defined(_WIN32)
-	ui->actionCheckForUpdates->setEnabled(false);
-	ui->actionRepair->setEnabled(false);
-
-	if (updateCheckThread && updateCheckThread->isRunning()) {
-		return;
-	}
-
-	updateCheckThread.reset(new AutoUpdateThread(false, true));
-	updateCheckThread->start();
-#endif
+	/* File-integrity repair permanently disabled in this fork */
 }
 
 void OBSBasic::on_actionRestartSafe_triggered()

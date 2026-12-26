@@ -1227,19 +1227,19 @@ void OBSBasic::OBSInit()
 
 	ui->sources->UpdateIcons();
 
-#if !defined(_WIN32)
+	/* Always remove updater & repair actions in this custom fork */
 	delete ui->actionRepair;
 	ui->actionRepair = nullptr;
-#if !defined(__APPLE__)
+	delete ui->actionCheckForUpdates;
+	ui->actionCheckForUpdates = nullptr;
+
+#if !defined(_WIN32) && !defined(__APPLE__)
 	delete ui->actionShowCrashLogs;
 	delete ui->actionUploadLastCrashLog;
 	delete ui->menuCrashLogs;
-	delete ui->actionCheckForUpdates;
 	ui->actionShowCrashLogs = nullptr;
 	ui->actionUploadLastCrashLog = nullptr;
 	ui->menuCrashLogs = nullptr;
-	ui->actionCheckForUpdates = nullptr;
-#endif
 #endif
 
 #ifdef __APPLE__
@@ -1250,15 +1250,6 @@ void OBSBasic::OBSInit()
 	/* Don't show menu to raise macOS-only permissions dialog */
 	delete ui->actionShowMacPermissions;
 	ui->actionShowMacPermissions = nullptr;
-#endif
-
-#if defined(_WIN32) || defined(__APPLE__)
-	if (App()->IsUpdaterDisabled()) {
-		ui->actionCheckForUpdates->setEnabled(false);
-#if defined(_WIN32)
-		ui->actionRepair->setEnabled(false);
-#endif
-	}
 #endif
 
 #ifndef WHATSNEW_ENABLED

@@ -1405,7 +1405,9 @@ bool OBSApp::IsPortableMode()
 
 bool OBSApp::IsUpdaterDisabled()
 {
-	return opt_disable_updater;
+	/* Updater is permanently disabled in this custom fork so official OBS
+	 * updates / file-integrity repairs can never overwrite fork binaries. */
+	return true;
 }
 
 bool OBSApp::IsMissingFilesCheckDisabled()
