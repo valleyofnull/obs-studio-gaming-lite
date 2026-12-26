@@ -3,11 +3,21 @@
 #include <obs.h>
 #include <obs-encoder.h>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 
 ID3D11Device *g_pD3D11Device = nullptr;
 ID3D11DeviceContext *g_pD3D11Ctx = nullptr;
 IDXGIFactory2 *g_pDXGIFactory = nullptr;
 IDXGIAdapter *g_pAdapter = nullptr;
+
+struct QsvSharedTex {
+	ComPtr<ID3D11Texture2D> tex;
+	ComPtr<IDXGIKeyedMutex> km;
+};
+
+static std::mutex g_d3d11CtxMutex;
+static std::unordered_map<uint32_t, QsvSharedTex> g_sharedTexCache;
 
 std::map<mfxMemId *, mfxHDL> allocResponses;
 std::map<mfxHDL, mfxFrameAllocResponse> allocDecodeResponses;
@@ -88,11 +98,17 @@ mfxStatus CreateHWDevice(mfxSession session, mfxHDL *deviceHandle, HWND hWnd, bo
 	}
 
 	// turn on multithreading for the DX11 context
-	CComQIPtr<ID3D10Multithread> p_mt(g_pD3D11Ctx);
+	ComQIPtr<ID3D10Multithread> p_mt(g_pD3D11Ctx);
 	if (p_mt) {
 		p_mt->SetMultithreadProtected(true);
 	} else {
 		return MFX_ERR_DEVICE_FAILED;
+	}
+
+	// Elevate Intel Arc / QSV encoder GPU thread priority so games don't starve encodes
+	ComQIPtr<IDXGIDevice> dxgi_dev(g_pD3D11Device);
+	if (dxgi_dev) {
+		dxgi_dev->SetGPUThreadPriority(1);
 	}
 
 	*deviceHandle = (mfxHDL)g_pD3D11Device;
@@ -100,7 +116,7 @@ mfxStatus CreateHWDevice(mfxSession session, mfxHDL *deviceHandle, HWND hWnd, bo
 	return MFX_ERR_NONE;
 }
 
-void SetHWDeviceContext(CComPtr<ID3D11DeviceContext> devCtx)
+void SetHWDeviceContext(ComPtr<ID3D11DeviceContext> devCtx)
 {
 	g_pD3D11Ctx = devCtx;
 	devCtx->GetDevice(&g_pD3D11Device);
@@ -109,6 +125,8 @@ void SetHWDeviceContext(CComPtr<ID3D11DeviceContext> devCtx)
 // Free HW device context
 void CleanupHWDevice()
 {
+	std::scoped_lock lock(g_d3d11CtxMutex);
+	g_sharedTexCache.clear();
 	if (g_pAdapter) {
 		g_pAdapter->Release();
 		g_pAdapter = NULL;
@@ -127,7 +145,7 @@ void CleanupHWDevice()
 	}
 }
 
-CComPtr<ID3D11DeviceContext> GetHWDeviceContext()
+ComPtr<ID3D11DeviceContext> GetHWDeviceContext()
 {
 	return g_pD3D11Ctx;
 }
@@ -247,7 +265,9 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 
 		ID3D11Texture2D *pTexture2D;
 
-		// Create surface textures
+		// Create surface textures (GPU-only; staging CPU textures are allocated lazily
+		// in simple_lock() only if the legacy CPU upload path is ever used, cutting
+		// Intel Arc / QSV surface memory in half for GPU texture encoding).
 		for (size_t i = 0; i < request->NumFrameSuggested / desc.ArraySize; i++) {
 			hRes = g_pD3D11Device->CreateTexture2D(&desc, NULL, &pTexture2D);
 
@@ -255,25 +275,9 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 				return MFX_ERR_MEMORY_ALLOC;
 			}
 
+			pTexture2D->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
 			mids[i]->memId = pTexture2D;
-		}
-
-		desc.ArraySize = 1;
-		desc.Usage = D3D11_USAGE_STAGING;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; // | D3D11_CPU_ACCESS_WRITE;
-		desc.BindFlags = 0;
-		desc.MiscFlags = 0;
-		//desc.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
-
-		// Create surface staging textures
-		for (size_t i = 0; i < request->NumFrameSuggested; i++) {
-			hRes = g_pD3D11Device->CreateTexture2D(&desc, NULL, &pTexture2D);
-
-			if (FAILED(hRes)) {
-				return MFX_ERR_MEMORY_ALLOC;
-			}
-
-			mids[i]->memIdStage = pTexture2D;
+			mids[i]->memIdStage = NULL;
 		}
 	}
 
@@ -285,6 +289,7 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 
 mfxStatus simple_alloc(mfxHDL pthis, mfxFrameAllocRequest *request, mfxFrameAllocResponse *response)
 {
+	std::scoped_lock lock(g_d3d11CtxMutex);
 	mfxStatus sts = MFX_ERR_NONE;
 
 	if (request->Type & MFX_MEMTYPE_SYSTEM_MEMORY) {
@@ -321,6 +326,7 @@ mfxStatus simple_lock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 {
 	pthis; // To suppress warning for this unused parameter
 
+	std::scoped_lock lock(g_d3d11CtxMutex);
 	HRESULT hRes = S_OK;
 
 	D3D11_TEXTURE2D_DESC desc = {0};
@@ -333,11 +339,30 @@ mfxStatus simple_lock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 	D3D11_MAP mapType = D3D11_MAP_READ;
 	UINT mapFlags = D3D11_MAP_FLAG_DO_NOT_WAIT;
 
-	if (NULL == pStage) {
+	/* Check whether pSurface is a P8 buffer (staging buffer) or a 2D texture */
+	D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	((ID3D11Resource *)pSurface)->GetType(&dim);
+
+	if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
 		hRes = g_pD3D11Ctx->Map(pSurface, 0, mapType, mapFlags, &lockedRect);
 		desc.Format = DXGI_FORMAT_P8;
 	} else {
 		pSurface->GetDesc(&desc);
+
+		/* Lazy-allocate CPU staging texture only when simple_lock() is actually used */
+		if (NULL == pStage) {
+			D3D11_TEXTURE2D_DESC stageDesc = desc;
+			stageDesc.ArraySize = 1;
+			stageDesc.Usage = D3D11_USAGE_STAGING;
+			stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+			stageDesc.BindFlags = 0;
+			stageDesc.MiscFlags = 0;
+			hRes = g_pD3D11Device->CreateTexture2D(&stageDesc, NULL, &pStage);
+			if (FAILED(hRes)) {
+				return MFX_ERR_LOCK_MEMORY;
+			}
+			memId->memIdStage = pStage;
+		}
 
 		// copy data only in case of user wants to read from stored surface
 		if (memId->rw & WILL_READ) {
@@ -346,7 +371,9 @@ mfxStatus simple_lock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 
 		do {
 			hRes = g_pD3D11Ctx->Map(pStage, 0, mapType, mapFlags, &lockedRect);
-			if (S_OK != hRes && DXGI_ERROR_WAS_STILL_DRAWING != hRes) {
+			if (DXGI_ERROR_WAS_STILL_DRAWING == hRes) {
+				SwitchToThread();
+			} else if (S_OK != hRes) {
 				return MFX_ERR_LOCK_MEMORY;
 			}
 		} while (DXGI_ERROR_WAS_STILL_DRAWING == hRes);
@@ -400,6 +427,7 @@ mfxStatus simple_unlock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 {
 	pthis; // To suppress warning for this unused parameter
 
+	std::scoped_lock lock(g_d3d11CtxMutex);
 	CustomMemId *memId = (CustomMemId *)mid;
 	ID3D11Texture2D *pSurface = (ID3D11Texture2D *)memId->memId;
 	ID3D11Texture2D *pStage = (ID3D11Texture2D *)memId->memIdStage;
@@ -431,23 +459,35 @@ mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key,
 	CustomMemId *memId = (CustomMemId *)mid;
 	ID3D11Texture2D *pSurface = (ID3D11Texture2D *)memId->memId;
 
-	IDXGIKeyedMutex *km;
-	ID3D11Texture2D *input_tex;
-	HRESULT hr;
+	std::scoped_lock lock(g_d3d11CtxMutex);
 
-	hr = g_pD3D11Device->OpenSharedResource((HANDLE)(uintptr_t)ptex->handle, IID_ID3D11Texture2D,
-						(void **)&input_tex);
-	if (FAILED(hr)) {
-		return MFX_ERR_INVALID_HANDLE;
+	/* Cache opened shared handles across frames instead of calling
+	 * OpenSharedResource + QueryInterface + Release 60-300 times/sec! */
+	auto it = g_sharedTexCache.find(ptex->handle);
+	if (it == g_sharedTexCache.end()) {
+		/* Bound cache size if OBS recreated textures (resolution/reset) */
+		if (g_sharedTexCache.size() >= 64) {
+			g_sharedTexCache.clear();
+		}
+
+		ComPtr<ID3D11Texture2D> input_tex;
+		HRESULT hr = g_pD3D11Device->OpenSharedResource((HANDLE)(uintptr_t)ptex->handle, IID_ID3D11Texture2D,
+								(void **)&input_tex);
+		if (FAILED(hr)) {
+			return MFX_ERR_INVALID_HANDLE;
+		}
+
+		ComQIPtr<IDXGIKeyedMutex> km(input_tex);
+		if (!km) {
+			return MFX_ERR_INVALID_HANDLE;
+		}
+
+		input_tex->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+		it = g_sharedTexCache.emplace(ptex->handle, QsvSharedTex{std::move(input_tex), std::move(km)}).first;
 	}
 
-	hr = input_tex->QueryInterface(IID_IDXGIKeyedMutex, (void **)&km);
-	if (FAILED(hr)) {
-		input_tex->Release();
-		return MFX_ERR_INVALID_HANDLE;
-	}
-
-	input_tex->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+	ID3D11Texture2D *input_tex = it->second.tex;
+	IDXGIKeyedMutex *km = it->second.km;
 
 	km->AcquireSync(lock_key, INFINITE);
 
@@ -457,9 +497,6 @@ mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key,
 	g_pD3D11Ctx->CopySubresourceRegion(pSurface, 0, 0, 0, 0, input_tex, 0, &SrcBox);
 
 	km->ReleaseSync(*next_key);
-
-	km->Release();
-	input_tex->Release();
 
 	return MFX_ERR_NONE;
 }
@@ -512,6 +549,8 @@ mfxStatus simple_free(mfxHDL pthis, mfxFrameAllocResponse *response)
 	if (NULL == response) {
 		return MFX_ERR_NULL_PTR;
 	}
+
+	std::scoped_lock lock(g_d3d11CtxMutex);
 
 	if (allocResponses.find(response->mids) == allocResponses.end()) {
 		// Decode free response handling

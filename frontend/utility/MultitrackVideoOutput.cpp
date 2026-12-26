@@ -263,11 +263,173 @@ static int nvenc_multipass_rank(const char *multipass)
 	return -1;
 }
 
-static bool apply_lightweight_nvenc_overrides(obs_data_t *settings, const char *encoder_type, size_t encoder_index,
-					      const GoLiveApi::VideoEncoderConfiguration &encoder_config,
-					      const MultitrackVideoLightweightConfig &lw)
+static int amf_preset_rank(const char *preset)
 {
-	if (!lw.enabled || !strstr(encoder_type, "nvenc")) {
+	if (!preset || !*preset)
+		return 0;
+	if (astrcmpi(preset, "speed") == 0)
+		return 1;
+	if (astrcmpi(preset, "balanced") == 0)
+		return 2;
+	if (astrcmpi(preset, "quality") == 0)
+		return 3;
+	if (astrcmpi(preset, "highQuality") == 0)
+		return 4;
+	return 0;
+}
+
+static int qsv_tu_heaviness(const char *tu)
+{
+	if (!tu || !*tu)
+		return 0;
+	if (astrcmpi(tu, "TU1") == 0 || astrcmpi(tu, "veryslow") == 0 || astrcmpi(tu, "quality") == 0)
+		return 7;
+	if (astrcmpi(tu, "TU2") == 0 || astrcmpi(tu, "slower") == 0)
+		return 6;
+	if (astrcmpi(tu, "TU3") == 0 || astrcmpi(tu, "slow") == 0)
+		return 5;
+	if (astrcmpi(tu, "TU4") == 0 || astrcmpi(tu, "medium") == 0 || astrcmpi(tu, "balanced") == 0)
+		return 4;
+	if (astrcmpi(tu, "TU5") == 0 || astrcmpi(tu, "fast") == 0)
+		return 3;
+	if (astrcmpi(tu, "TU6") == 0 || astrcmpi(tu, "faster") == 0)
+		return 2;
+	if (astrcmpi(tu, "TU7") == 0 || astrcmpi(tu, "veryfast") == 0 || astrcmpi(tu, "speed") == 0)
+		return 1;
+	return 0;
+}
+
+static bool apply_lightweight_amf_overrides(obs_data_t *settings, const char *encoder_type, size_t encoder_index,
+					    const GoLiveApi::VideoEncoderConfiguration &encoder_config,
+					    const MultitrackVideoLightweightConfig &lw)
+{
+	bool changed = false;
+	const char *target_preset = nullptr;
+
+	if (encoder_index == 0) {
+		if (astrcmpi(lw.main_preset.c_str(), "p5") == 0) {
+			target_preset = "quality";
+		} else if (astrcmpi(lw.main_preset.c_str(), "p4") == 0) {
+			target_preset = "balanced";
+		} else if (astrcmpi(lw.main_preset.c_str(), "p3") == 0) {
+			target_preset = "speed";
+		}
+	} else {
+		if (astrcmpi(lw.secondary_profile.c_str(), "esport") == 0) {
+			target_preset = "speed";
+		} else if (astrcmpi(lw.secondary_profile.c_str(), "balanced") == 0) {
+			target_preset = "balanced";
+		}
+	}
+
+	if (target_preset) {
+		const int target_rank = amf_preset_rank(target_preset);
+		const char *cur_preset = obs_data_has_user_value(settings, "preset")
+						 ? obs_data_get_string(settings, "preset")
+						 : nullptr;
+		const int cur_rank = amf_preset_rank(cur_preset);
+		if (target_rank > 0 && (cur_rank == 0 || cur_rank > target_rank)) {
+			obs_data_set_string(settings, "preset", target_preset);
+			changed = true;
+		}
+	}
+
+	/* Disable AMD GPU-compute Pre-Analysis (analogous to NVENC Look-ahead) to avoid competing with games */
+	if (astrcmpi(lw.cuda_mode.c_str(), "disable_all") == 0 ||
+	    astrcmpi(lw.cuda_mode.c_str(), "aq_main_only") == 0) {
+		obs_data_set_bool(settings, "pre_analysis", false);
+		changed = true;
+	}
+
+	if (changed) {
+		blog(LOG_INFO,
+		     "MultitrackVideoOutput [Lightweight AMD AMF]: encoder %zu (%s %" PRIu32 "x%" PRIu32
+		     ") preset=%s pre_analysis=%s",
+		     encoder_index, encoder_type, encoder_config.width, encoder_config.height,
+		     obs_data_has_user_value(settings, "preset") ? obs_data_get_string(settings, "preset")
+								 : "(default)",
+		     obs_data_has_user_value(settings, "pre_analysis")
+			     ? (obs_data_get_bool(settings, "pre_analysis") ? "true" : "false")
+			     : "(default)");
+	}
+
+	return changed;
+}
+
+static bool apply_lightweight_qsv_overrides(obs_data_t *settings, const char *encoder_type, size_t encoder_index,
+					    const GoLiveApi::VideoEncoderConfiguration &encoder_config,
+					    const MultitrackVideoLightweightConfig &lw)
+{
+	bool changed = false;
+	const char *target_tu = nullptr;
+
+	if (encoder_index == 0) {
+		if (astrcmpi(lw.main_preset.c_str(), "p5") == 0) {
+			target_tu = "TU3";
+		} else if (astrcmpi(lw.main_preset.c_str(), "p4") == 0) {
+			target_tu = "TU4";
+		} else if (astrcmpi(lw.main_preset.c_str(), "p3") == 0) {
+			target_tu = "TU6";
+		}
+	} else {
+		if (astrcmpi(lw.secondary_profile.c_str(), "esport") == 0) {
+			target_tu = "TU7";
+		} else if (astrcmpi(lw.secondary_profile.c_str(), "balanced") == 0) {
+			target_tu = "TU5";
+		}
+	}
+
+	if (target_tu) {
+		const int target_heavy = qsv_tu_heaviness(target_tu);
+		const char *cur_tu = obs_data_has_user_value(settings, "target_usage")
+					     ? obs_data_get_string(settings, "target_usage")
+					     : nullptr;
+		const int cur_heavy = qsv_tu_heaviness(cur_tu);
+		if (target_heavy > 0 && (cur_heavy == 0 || cur_heavy > target_heavy)) {
+			obs_data_set_string(settings, "target_usage", target_tu);
+			changed = true;
+		}
+	}
+
+	/* Lower look-ahead / surface depth on secondary Intel Arc / QSV tracks */
+	if (encoder_index > 0 || astrcmpi(lw.cuda_mode.c_str(), "disable_all") == 0) {
+		const char *cur_lat = obs_data_has_user_value(settings, "latency")
+					      ? obs_data_get_string(settings, "latency")
+					      : "normal";
+		if (astrcmpi(cur_lat, "normal") == 0) {
+			obs_data_set_string(settings, "latency", "low");
+			changed = true;
+		}
+	}
+
+	if (changed) {
+		blog(LOG_INFO,
+		     "MultitrackVideoOutput [Lightweight Intel QSV]: encoder %zu (%s %" PRIu32 "x%" PRIu32
+		     ") target_usage=%s latency=%s",
+		     encoder_index, encoder_type, encoder_config.width, encoder_config.height,
+		     obs_data_has_user_value(settings, "target_usage") ? obs_data_get_string(settings, "target_usage")
+								       : "(default)",
+		     obs_data_has_user_value(settings, "latency") ? obs_data_get_string(settings, "latency")
+								  : "(default)");
+	}
+
+	return changed;
+}
+
+static bool apply_lightweight_encoder_overrides(obs_data_t *settings, const char *encoder_type, size_t encoder_index,
+						const GoLiveApi::VideoEncoderConfiguration &encoder_config,
+						const MultitrackVideoLightweightConfig &lw)
+{
+	if (!lw.enabled || !encoder_type) {
+		return false;
+	}
+	if (strstr(encoder_type, "amf")) {
+		return apply_lightweight_amf_overrides(settings, encoder_type, encoder_index, encoder_config, lw);
+	}
+	if (strstr(encoder_type, "qsv")) {
+		return apply_lightweight_qsv_overrides(settings, encoder_type, encoder_index, encoder_config, lw);
+	}
+	if (!strstr(encoder_type, "nvenc")) {
 		return false;
 	}
 
@@ -446,15 +608,15 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 	}
 
 	OBSDataAutoRelease encoder_settings = build_base_settings();
-	const bool applied_nvenc = apply_lightweight_nvenc_overrides(encoder_settings, encoder_type, encoder_index,
-								     encoder_config, lightweight_config);
-	if (applied_nvenc) {
+	const bool applied_lw = apply_lightweight_encoder_overrides(encoder_settings, encoder_type, encoder_index,
+								    encoder_config, lightweight_config);
+	if (applied_lw) {
 		overrides_applied = true;
 	}
 
 	OBSEncoderAutoRelease video_encoder =
 		obs_video_encoder_create(encoder_type, name_buffer, encoder_settings, nullptr);
-	if (!video_encoder && applied_nvenc) {
+	if (!video_encoder && applied_lw) {
 		blog(LOG_WARNING,
 		     "MultitrackVideoOutput: Failed to create encoder '%s' with lightweight settings, falling back to platform defaults",
 		     name_buffer->array);
