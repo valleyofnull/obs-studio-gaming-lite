@@ -507,11 +507,12 @@ try {
 		}
 	}
 
-	/* Elevate AMD encoder GPU thread priority to prevent game starvation on 1-PC setups */
+	/* Elevate AMD encoder GPU thread priority & keep DXGI frame latency at 1 */
 	{
-		ComQIPtr<IDXGIDevice> dxgi_dev(device);
-		if (dxgi_dev) {
-			dxgi_dev->SetGPUThreadPriority(1);
+		ComQIPtr<IDXGIDevice1> dxgi_dev1(device);
+		if (dxgi_dev1) {
+			dxgi_dev1->SetGPUThreadPriority(1);
+			dxgi_dev1->SetMaximumFrameLatency(1);
 		}
 	}
 

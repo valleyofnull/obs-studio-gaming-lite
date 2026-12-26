@@ -105,10 +105,11 @@ mfxStatus CreateHWDevice(mfxSession session, mfxHDL *deviceHandle, HWND hWnd, bo
 		return MFX_ERR_DEVICE_FAILED;
 	}
 
-	// Elevate Intel Arc / QSV encoder GPU thread priority so games don't starve encodes
-	ComQIPtr<IDXGIDevice> dxgi_dev(g_pD3D11Device);
-	if (dxgi_dev) {
-		dxgi_dev->SetGPUThreadPriority(1);
+	// Elevate Intel Arc / QSV encoder GPU thread priority & tighten DXGI latency to 1
+	ComQIPtr<IDXGIDevice1> dxgi_dev1(g_pD3D11Device);
+	if (dxgi_dev1) {
+		dxgi_dev1->SetGPUThreadPriority(1);
+		dxgi_dev1->SetMaximumFrameLatency(1);
 	}
 
 	*deviceHandle = (mfxHDL)g_pD3D11Device;

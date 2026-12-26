@@ -59,6 +59,12 @@ endif()
 set(_obs_msvc_c_options /MP /Zc:__cplusplus /Zc:preprocessor)
 set(_obs_msvc_cpp_options /MP /Zc:__cplusplus /Zc:preprocessor)
 
+# AVX2 + FMA optimization for modern x64 CPUs (Intel Haswell 2013+ / AMD Zen+)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  list(APPEND _obs_msvc_c_options $<$<NOT:$<CONFIG:Debug>>:/arch:AVX2>)
+  list(APPEND _obs_msvc_cpp_options $<$<NOT:$<CONFIG:Debug>>:/arch:AVX2>)
+endif()
+
 if(CMAKE_CXX_STANDARD GREATER_EQUAL 20)
   list(APPEND _obs_msvc_cpp_options /Zc:char8_t-)
 endif()

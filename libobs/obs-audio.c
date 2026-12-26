@@ -18,6 +18,9 @@
 #include <inttypes.h>
 #include "obs-internal.h"
 #include "util/sse-intrin.h"
+#if !defined(NO_INTRINSICS) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "util/util_uint64.h"
 
 struct ts_info {
@@ -118,6 +121,13 @@ static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *sour
 			const float *aud = source->audio_output_buf[mix_idx][ch];
 			size_t i = 0;
 #ifndef NO_INTRINSICS
+#ifdef __AVX2__
+			for (; (i + 7) < total_floats; i += 8) {
+				__m256 m = _mm256_loadu_ps(&mix[i]);
+				__m256 a = _mm256_loadu_ps(&aud[i]);
+				_mm256_storeu_ps(&mix[i], _mm256_add_ps(m, a));
+			}
+#endif
 			for (; (i + 3) < total_floats; i += 4) {
 				__m128 m = _mm_loadu_ps(&mix[i]);
 				__m128 a = _mm_loadu_ps(&aud[i]);

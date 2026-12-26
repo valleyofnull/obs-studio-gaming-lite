@@ -25,6 +25,9 @@
 #include "../util/profiler.h"
 #include "../util/util_uint64.h"
 #include "../util/sse-intrin.h"
+#if !defined(NO_INTRINSICS) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "audio-io.h"
 #include "audio-resampler.h"
@@ -147,6 +150,10 @@ static inline void clamp_audio_output(struct audio_output *audio, size_t bytes, 
 
 		const bool need_unclamped = mix->unclamped_input_count > 0;
 #ifndef NO_INTRINSICS
+#ifdef __AVX2__
+		const __m256 vmin256 = _mm256_set1_ps(-1.0f);
+		const __m256 vmax256 = _mm256_set1_ps(1.0f);
+#endif
 		const __m128 vmin = _mm_set1_ps(-1.0f);
 		const __m128 vmax = _mm_set1_ps(1.0f);
 #endif
@@ -158,6 +165,15 @@ static inline void clamp_audio_output(struct audio_output *audio, size_t bytes, 
 
 			size_t i = 0;
 #ifndef NO_INTRINSICS
+#ifdef __AVX2__
+			for (; (i + 7) < float_size; i += 8) {
+				__m256 v = _mm256_loadu_ps(&mix_data[i]);
+				__m256 not_nan = _mm256_cmp_ps(v, v, _CMP_EQ_OQ);
+				v = _mm256_and_ps(not_nan, v);
+				v = _mm256_min_ps(vmax256, _mm256_max_ps(vmin256, v));
+				_mm256_storeu_ps(&mix_data[i], v);
+			}
+#endif
 			for (; (i + 3) < float_size; i += 4) {
 				__m128 v = _mm_loadu_ps(&mix_data[i]);
 				__m128 not_nan = _mm_cmpeq_ps(v, v);

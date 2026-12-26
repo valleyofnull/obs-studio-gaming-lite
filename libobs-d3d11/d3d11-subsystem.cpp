@@ -245,10 +245,25 @@ gs_swap_chain::gs_swap_chain(gs_device *device, const gs_init_data *data)
 
 		effect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+		BOOL tearingSupported = FALSE;
+		if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearingSupported,
+							    sizeof(tearingSupported))) &&
+		    tearingSupported) {
+			flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+			allowTearing = true;
+		}
 	}
 
 	space = make_swap_desc(device, swapDesc, &initData, effect, flags);
 	HRESULT hr = device->factory->CreateSwapChain(device->device, &swapDesc, swap.Assign());
+	if (FAILED(hr) && allowTearing) {
+		/* Fallback cleanly if tearing flag is rejected on an exotic driver/remote session */
+		allowTearing = false;
+		flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+		space = make_swap_desc(device, swapDesc, &initData, effect, flags);
+		hr = device->factory->CreateSwapChain(device->device, &swapDesc, swap.Assign());
+	}
 	if (FAILED(hr)) {
 		throw HRError("Failed to create swap chain", hr);
 	}
@@ -258,7 +273,11 @@ gs_swap_chain::gs_swap_chain(gs_device *device, const gs_init_data *data)
 
 	if (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
 		ComPtr<IDXGISwapChain2> swap2 = ComQIPtr<IDXGISwapChain2>(swap);
-		hWaitable = swap2->GetFrameLatencyWaitableObject();
+		if (swap2) {
+			/* Keep preview swapchain latency at 1 frame instead of default 3 */
+			swap2->SetMaximumFrameLatency(1);
+			hWaitable = swap2->GetFrameLatencyWaitableObject();
+		}
 		if (hWaitable == NULL) {
 			throw HRError("Failed to GetFrameLatencyWaitableObject", hr);
 		}
@@ -674,6 +693,15 @@ void gs_device::InitDevice(uint32_t adapterIdx)
 	}
 
 	ApplyDevicePriority();
+
+	/* Cache ID3D11DeviceContext1 for DiscardView() and tighten DXGI max frame latency to 1 */
+	context1 = ComQIPtr<ID3D11DeviceContext1>(context);
+	{
+		ComQIPtr<IDXGIDevice1> dxgi_dev1(device);
+		if (dxgi_dev1) {
+			dxgi_dev1->SetMaximumFrameLatency(1);
+		}
+	}
 
 	/* ---------------------------------------- */
 	/* check for nv12 texture output support    */
@@ -2476,6 +2504,9 @@ void device_clear(gs_device_t *device, uint32_t clear_flags, const struct vec4 *
 			const int side = device->curRenderSide;
 			ID3D11RenderTargetView *const rtv = device->curFramebufferSrgb ? tex->renderTargetLinear[side]
 										       : tex->renderTarget[side];
+			/* Hint tiled/DCC GPUs to skip reading back stale previous-frame VRAM tiles */
+			if (device->context1)
+				device->context1->DiscardView(rtv);
 			device->context->ClearRenderTargetView(rtv, color->ptr);
 		}
 	}
@@ -2490,6 +2521,8 @@ void device_clear(gs_device_t *device, uint32_t clear_flags, const struct vec4 *
 		}
 
 		if (flags && device->curZStencilBuffer->view) {
+			if (device->context1 && flags == (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL))
+				device->context1->DiscardView(device->curZStencilBuffer->view);
 			device->context->ClearDepthStencilView(device->curZStencilBuffer->view, flags, depth, stencil);
 		}
 	}
@@ -2529,8 +2562,14 @@ void device_present(gs_device_t *device)
 		device->boundDSV = nullptr;
 		device->curFramebufferInvalidate = true;
 
-		const UINT interval = curSwapChain->hWaitable ? 1 : 0;
-		const HRESULT hr = curSwapChain->swap->Present(interval, 0);
+		HRESULT hr;
+		if (curSwapChain->allowTearing) {
+			/* Flip-model immediate present avoids 60 Hz secondary-monitor DWM VSync stalls */
+			hr = curSwapChain->swap->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+		} else {
+			const UINT interval = curSwapChain->hWaitable ? 1 : 0;
+			hr = curSwapChain->swap->Present(interval, 0);
+		}
 		if (hr == DXGI_STATUS_OCCLUDED) {
 			curSwapChain->occluded = true;
 		} else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {

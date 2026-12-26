@@ -65,6 +65,14 @@ struct mp_decode {
 	AVPacket *pkt;
 	bool packet_pending;
 	struct deque packets;
+
+#ifdef _WIN32
+	/* Persistent D3D11VA staging surface for fast AVX2 MOVNTDQA readback */
+	void *d3d11_stage;
+	uint32_t d3d11_stage_w;
+	uint32_t d3d11_stage_h;
+	int d3d11_stage_fmt;
+#endif
 };
 
 extern bool mp_decode_init(struct mp_media *media, enum AVMediaType type, bool hw);

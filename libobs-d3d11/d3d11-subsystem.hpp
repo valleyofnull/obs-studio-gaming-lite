@@ -824,6 +824,7 @@ struct gs_swap_chain : gs_obj {
 	ComPtr<IDXGISwapChain> swap;
 	HANDLE hWaitable = NULL;
 	bool occluded = false;
+	bool allowTearing = false;
 
 	void InitTarget(uint32_t cx, uint32_t cy);
 	void InitZStencilBuffer(uint32_t cx, uint32_t cy);
@@ -976,6 +977,7 @@ struct gs_device {
 	ComPtr<IDXGIAdapter1> adapter;
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
+	ComPtr<ID3D11DeviceContext1> context1;
 	uint32_t adpIdx = 0;
 	bool nv12Supported = false;
 	bool p010Supported = false;

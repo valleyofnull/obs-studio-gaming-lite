@@ -84,6 +84,12 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 				video->fused_nv12_scale = true;
 				video->fused_nv12_bicubic = true;
 				video->conversion_techs[0] = "NV12_Y_Bicubic";
+			} else if (video->ovi.scale_type == OBS_SCALE_LANCZOS &&
+				   info->width >= (video->ovi.base_width / 2) &&
+				   info->height >= (video->ovi.base_height / 2)) {
+				video->fused_nv12_scale = true;
+				video->fused_nv12_bicubic = true;
+				video->conversion_techs[0] = "NV12_Y_Lanczos";
 			} else {
 				video->conversion_techs[0] = "NV12_Y";
 			}
