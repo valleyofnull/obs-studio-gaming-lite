@@ -22,18 +22,57 @@ static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
 	NV_ENC_CREATE_BITSTREAM_BUFFER buf = {NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
 
+	bs->ptr = NULL;
+#ifdef _WIN32
+	bs->completion_event = NULL;
+#endif
+
 	if (NV_FAILED(nv.nvEncCreateBitstreamBuffer(enc->session, &buf))) {
 		return false;
 	}
 
 	bs->ptr = buf.bitstreamBuffer;
+
+#ifdef _WIN32
+	if (enc->async_mode) {
+		bs->completion_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+		if (!bs->completion_event) {
+			error("Failed to create NVENC async completion event");
+			nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+			bs->ptr = NULL;
+			return false;
+		}
+		NV_ENC_EVENT_PARAMS ev = {NV_ENC_EVENT_PARAMS_VER};
+		ev.completionEvent = bs->completion_event;
+		if (NV_FAILED(nv.nvEncRegisterAsyncEvent(enc->session, &ev))) {
+			CloseHandle(bs->completion_event);
+			bs->completion_event = NULL;
+			nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+			bs->ptr = NULL;
+			return false;
+		}
+	}
+#endif
+
 	return true;
 }
 
 static void nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
+#ifdef _WIN32
+	if (bs->completion_event) {
+		if (enc->session) {
+			NV_ENC_EVENT_PARAMS ev = {NV_ENC_EVENT_PARAMS_VER};
+			ev.completionEvent = bs->completion_event;
+			nv.nvEncUnregisterAsyncEvent(enc->session, &ev);
+		}
+		CloseHandle(bs->completion_event);
+		bs->completion_event = NULL;
+	}
+#endif
 	if (bs->ptr) {
 		nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+		bs->ptr = NULL;
 	}
 }
 
@@ -165,7 +204,13 @@ static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_
 	params->darHeight = height;
 	params->frameRateNum = fps_num;
 	params->frameRateDen = fps_den;
+#ifdef _WIN32
+	enc->async_mode = nv_get_cap(enc, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT) != 0;
+	params->enableEncodeAsync = enc->async_mode ? 1 : 0;
+#else
+	enc->async_mode = false;
 	params->enableEncodeAsync = 0;
+#endif
 	params->enablePTD = 1;
 	params->encodeConfig = &enc->config;
 	params->tuningInfo = nv_tuning;
@@ -317,15 +362,23 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		get_user_arg_int(enc, "lookaheadDepth", &rc_lookahead);
 	}
 
-	int buf_count = max(4, config->frameIntervalP * 2 * 2);
+	/* Tight NVENC surface queue when lookahead is disabled:
+	 * Without lookahead, NVENC only needs frameIntervalP frames for B-frame
+	 * reordering + 3 pipeline slots (e.g. 6 buffers / 4 frame delay for bf=2
+	 * instead of 12 / 11), halving NVENC VRAM & latency with zero quality loss. */
+	int buf_count;
+	int output_delay;
 	if (lookahead) {
+		buf_count = max(4, config->frameIntervalP * 2 * 2);
 		buf_count = max(buf_count, config->frameIntervalP + rc_lookahead + EXTRA_BUFFERS);
+		buf_count = min(64, buf_count);
+		output_delay = buf_count - 1;
+	} else {
+		buf_count = max(4, config->frameIntervalP + 3);
+		buf_count = min(64, buf_count);
+		output_delay = max(config->frameIntervalP, buf_count - 2);
 	}
-
-	buf_count = min(64, buf_count);
 	enc->buf_count = buf_count;
-
-	const int output_delay = buf_count - 1;
 	enc->output_delay = output_delay;
 
 	if (lookahead) {
@@ -413,6 +466,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\tlookahead:    %s (%d frames)\n", lookahead ? "true" : "false",
 		  config->rcParams.lookaheadDepth);
 	dstr_catf(&log, "\taq:           %s\n", enc->props.adaptive_quantization ? "true" : "false");
+	dstr_catf(&log, "\tasync:        %s\n", enc->async_mode ? "true" : "false");
+	dstr_catf(&log, "\tbuffers:      %u (delay %d)\n", enc->buf_count, enc->output_delay);
 
 	if (enc->props.split_encode) {
 		dstr_catf(&log, "\tsplit encode: %ld\n", enc->props.split_encode);
@@ -1054,8 +1109,21 @@ static void nvenc_destroy(void *data)
 	if (enc->encode_started) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+#ifdef _WIN32
+		HANDLE eos_event = NULL;
+		if (enc->async_mode && enc->bitstreams.num > 0) {
+			size_t eos_idx = enc->next_bitstream < enc->bitstreams.num ? enc->next_bitstream : 0;
+			eos_event = enc->bitstreams.array[eos_idx].completion_event;
+			params.completionEvent = eos_event;
+		}
+#endif
 		nv.nvEncEncodePicture(enc->session, &params);
 		get_encoded_packet(enc, true);
+#ifdef _WIN32
+		if (eos_event) {
+			WaitForSingleObject(eos_event, 500);
+		}
+#endif
 	}
 
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
@@ -1127,6 +1195,15 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 #endif
 
 		/* ---------------- */
+
+#ifdef _WIN32
+		if (enc->async_mode && bs->completion_event) {
+			DWORD wait_res = WaitForSingleObject(bs->completion_event, 2000);
+			if (wait_res == WAIT_TIMEOUT) {
+				warn("NVENC async completion event timed out (2000ms); attempting lock");
+			}
+		}
+#endif
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bs->ptr;
@@ -1316,6 +1393,11 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.inputHeight = enc->cy;
 	params.inputPitch = enc->cx;
 	params.outputBitstream = bs->ptr;
+#ifdef _WIN32
+	if (enc->async_mode) {
+		params.completionEvent = bs->completion_event;
+	}
+#endif
 	params.frameIdx = (uint32_t)pts;
 
 	if (enc->non_texture) {
