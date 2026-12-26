@@ -492,8 +492,18 @@ mfxStatus QSV_Encoder_Internal::AllocateSurfaces()
 
 	EncRequest.Type |= WILL_WRITE;
 
-	// SNB hack. On some SNB, it seems to require more surfaces
-	EncRequest.NumFrameSuggested += m_mfxEncParams.AsyncDepth;
+	// SNB hack only needed on legacy pre-Arc platforms; on Intel Arc (DG2+)
+	// avoid over-allocating AsyncDepth extra full-frame VRAM surfaces.
+	mfxPlatform platform = {};
+	MFXVideoCORE_QueryPlatform(m_session, &platform);
+	PRAGMA_WARN_PUSH
+	PRAGMA_WARN_DEPRECATION
+	if (platform.CodeName < MFX_PLATFORM_DG2) {
+		EncRequest.NumFrameSuggested += m_mfxEncParams.AsyncDepth;
+	} else {
+		EncRequest.NumFrameSuggested += 1;
+	}
+	PRAGMA_WARN_POP
 
 	// Allocate required surfaces
 	if (m_bUseTexAlloc) {

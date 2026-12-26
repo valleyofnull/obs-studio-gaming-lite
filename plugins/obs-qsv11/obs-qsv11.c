@@ -99,6 +99,9 @@ struct obs_qsv {
 
 	os_performance_token_t *performance_token;
 
+	pthread_mutex_t encode_lock;
+	bool encode_lock_init;
+
 	uint32_t roi_increment;
 };
 
@@ -155,6 +158,9 @@ static void obs_qsv_destroy(void *data)
 	if (obsqsv) {
 		os_end_high_performance(obsqsv->performance_token);
 		clear_data(obsqsv);
+		if (obsqsv->encode_lock_init) {
+			pthread_mutex_destroy(&obsqsv->encode_lock);
+		}
 		da_free(obsqsv->packet_data);
 		bfree(obsqsv);
 	}
@@ -814,6 +820,8 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 	}
 
 	obsqsv->performance_token = os_request_high_performance("qsv encoding");
+	pthread_mutex_init(&obsqsv->encode_lock, NULL);
+	obsqsv->encode_lock_init = true;
 
 	return obsqsv;
 }
@@ -1197,7 +1205,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	if (!frame || !packet || !received_packet)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_lock);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1221,7 +1229,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_lock);
 		return false;
 	}
 
@@ -1232,7 +1240,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	pthread_mutex_unlock(&obsqsv->encode_lock);
 
 	return true;
 }
@@ -1255,7 +1263,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	if (!packet || !received_packet)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_lock);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1273,7 +1281,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_lock);
 		return false;
 	}
 
@@ -1284,7 +1292,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	pthread_mutex_unlock(&obsqsv->encode_lock);
 
 	return true;
 }

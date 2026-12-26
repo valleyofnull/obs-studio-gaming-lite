@@ -21,6 +21,7 @@
 #include <dxgi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 
 #include <util/windows/device-enum.h>
 #include <util/windows/HRError.hpp>
@@ -196,6 +197,20 @@ struct amf_base {
 using d3dtex_t = ComPtr<ID3D11Texture2D>;
 using buf_t = std::vector<uint8_t>;
 
+/* Shared D3D11 Device Pool per AMD GPU LUID (1 multithread-protected device
+ * shared across all active AMF encoder tracks in Enhanced Broadcasting /
+ * simultaneous Stream + Recording). */
+struct shared_amf_d3d11 {
+	LUID luid = {0, 0};
+	bool has_luid = false;
+	ComPtr<ID3D11Device> device;
+	ComPtr<ID3D11DeviceContext> context;
+	std::mutex ctx_lock;
+	uint32_t refcount = 0;
+};
+
+static void amf_release_shared_d3d11(shared_amf_d3d11 *slot);
+
 struct amf_texencode : amf_base, public AMFSurfaceObserver {
 	volatile bool destroying = false;
 
@@ -207,9 +222,38 @@ struct amf_texencode : amf_base, public AMFSurfaceObserver {
 
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
+	shared_amf_d3d11 *shared_dev = nullptr;
 
 	inline amf_texencode() : amf_base(false) {}
-	~amf_texencode() { os_atomic_set_bool(&destroying, true); }
+	~amf_texencode()
+	{
+		os_atomic_set_bool(&destroying, true);
+		/* Destroy AMF session & textures before releasing shared D3D11 pool ref */
+		queued_packets.clear();
+		packet_data = nullptr;
+		header = nullptr;
+		roi_map = nullptr;
+		if (amf_encoder) {
+			amf_encoder->Terminate();
+			amf_encoder = nullptr;
+		}
+		if (amf_context) {
+			amf_context->Terminate();
+			amf_context = nullptr;
+		}
+		{
+			std::scoped_lock lock(textures_mutex);
+			active_textures.clear();
+			available_textures.clear();
+		}
+		input_textures.clear();
+		context = nullptr;
+		device = nullptr;
+		if (shared_dev) {
+			amf_release_shared_d3d11(shared_dev);
+			shared_dev = nullptr;
+		}
+	}
 
 	void AMF_STD_CALL OnSurfaceDataRelease(amf::AMFSurface *surf) override
 	{
@@ -325,13 +369,60 @@ static HMODULE get_lib(const char *lib)
 
 typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
 
+static std::mutex g_amf_pool_mutex;
+static std::vector<std::unique_ptr<shared_amf_d3d11>> g_amf_pool;
+
+static inline bool amf_luid_equal(LUID a, LUID b)
+{
+	return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+static bool amf_get_obs_adapter_luid(LUID *luid_out)
+{
+	bool found = false;
+	obs_enter_graphics();
+	if (gs_get_device_type() == GS_DEVICE_DIRECT3D_11) {
+		ID3D11Device *obs_dev = (ID3D11Device *)gs_get_device_obj();
+		if (obs_dev) {
+			ComQIPtr<IDXGIDevice> dxgi_dev(obs_dev);
+			ComPtr<IDXGIAdapter> adapter;
+			if (dxgi_dev && SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+				DXGI_ADAPTER_DESC desc;
+				if (SUCCEEDED(adapter->GetDesc(&desc))) {
+					*luid_out = desc.AdapterLuid;
+					found = true;
+				}
+			}
+		}
+	}
+	obs_leave_graphics();
+	return found;
+}
+
+static void amf_release_shared_d3d11(shared_amf_d3d11 *slot)
+{
+	if (!slot)
+		return;
+	std::scoped_lock lock(g_amf_pool_mutex);
+	if (slot->refcount > 0 && --slot->refcount == 0) {
+		slot->context = nullptr;
+		slot->device = nullptr;
+		for (auto it = g_amf_pool.begin(); it != g_amf_pool.end(); ++it) {
+			if (it->get() == slot) {
+				g_amf_pool.erase(it);
+				break;
+			}
+		}
+	}
+}
+
 static bool amf_init_d3d11(amf_texencode *enc)
 try {
 	HMODULE dxgi = get_lib("DXGI.dll");
 	HMODULE d3d11 = get_lib("D3D11.dll");
 	CREATEDXGIFACTORY1PROC create_dxgi;
 	PFN_D3D11_CREATE_DEVICE create_device;
-	ComPtr<IDXGIFactory> factory;
+	ComPtr<IDXGIFactory1> factory;
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
 	ComPtr<IDXGIAdapter> adapter;
@@ -343,6 +434,25 @@ try {
 		      "That definitely shouldn't be possible.";
 	}
 
+	LUID obs_luid = {0, 0};
+	const bool has_obs_luid = amf_get_obs_adapter_luid(&obs_luid);
+
+	/* 1. Try reusing an existing healthy shared D3D11 device on the same AMD GPU */
+	if (has_obs_luid) {
+		std::scoped_lock lock(g_amf_pool_mutex);
+		for (auto &slot : g_amf_pool) {
+			if (slot && slot->refcount > 0 && slot->device && slot->context && slot->has_luid &&
+			    amf_luid_equal(slot->luid, obs_luid) && slot->device->GetDeviceRemovedReason() == S_OK) {
+				slot->refcount++;
+				enc->shared_dev = slot.get();
+				enc->device = slot->device;
+				enc->context = slot->context;
+				info("Reusing shared AMF D3D11 device (active sessions on GPU: %u)", slot->refcount);
+				return true;
+			}
+		}
+	}
+
 	create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
 	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
 
@@ -350,17 +460,31 @@ try {
 		throw "Failed to load D3D11/DXGI procedures";
 	}
 
-	hr = create_dxgi(__uuidof(IDXGIFactory2), (void **)&factory);
+	hr = create_dxgi(__uuidof(IDXGIFactory1), (void **)&factory);
 	if (FAILED(hr)) {
 		throw HRError("CreateDXGIFactory1 failed", hr);
 	}
 
-	obs_video_info ovi;
-	obs_get_video_info(&ovi);
+	if (has_obs_luid) {
+		ComPtr<IDXGIAdapter1> adapter1;
+		for (UINT i = 0; factory->EnumAdapters1(i, &adapter1) != DXGI_ERROR_NOT_FOUND; i++) {
+			DXGI_ADAPTER_DESC1 desc1;
+			if (SUCCEEDED(adapter1->GetDesc1(&desc1)) && amf_luid_equal(desc1.AdapterLuid, obs_luid)) {
+				adapter = adapter1;
+				break;
+			}
+			adapter1 = nullptr;
+		}
+	}
 
-	hr = factory->EnumAdapters(ovi.adapter, &adapter);
-	if (FAILED(hr)) {
-		throw HRError("EnumAdapters failed", hr);
+	if (!adapter) {
+		obs_video_info ovi;
+		obs_get_video_info(&ovi);
+
+		hr = factory->EnumAdapters(ovi.adapter, &adapter);
+		if (FAILED(hr)) {
+			throw HRError("EnumAdapters failed", hr);
+		}
 	}
 
 	adapter->GetDesc(&desc);
@@ -375,8 +499,50 @@ try {
 		throw HRError("D3D11CreateDevice failed", hr);
 	}
 
-	enc->device = device;
-	enc->context = context;
+	/* Enable D3D11 multithread protection for shared multi-track AMF encoding */
+	{
+		ComQIPtr<ID3D11Multithread> mt(device);
+		if (mt) {
+			mt->SetMultithreadProtected(TRUE);
+		}
+	}
+
+	/* Elevate AMD encoder GPU thread priority to prevent game starvation on 1-PC setups */
+	{
+		ComQIPtr<IDXGIDevice> dxgi_dev(device);
+		if (dxgi_dev) {
+			dxgi_dev->SetGPUThreadPriority(1);
+		}
+	}
+
+	/* 2. Publish in shared pool (handling concurrent creation race) */
+	{
+		std::scoped_lock lock(g_amf_pool_mutex);
+		for (auto &slot : g_amf_pool) {
+			if (slot && slot->refcount > 0 && slot->device && slot->context && slot->has_luid &&
+			    amf_luid_equal(slot->luid, desc.AdapterLuid) &&
+			    slot->device->GetDeviceRemovedReason() == S_OK) {
+				slot->refcount++;
+				enc->shared_dev = slot.get();
+				enc->device = slot->device;
+				enc->context = slot->context;
+				info("Reusing shared AMF D3D11 device (active sessions on GPU: %u)", slot->refcount);
+				return true;
+			}
+		}
+
+		auto slot = std::make_unique<shared_amf_d3d11>();
+		slot->luid = desc.AdapterLuid;
+		slot->has_luid = true;
+		slot->device = device;
+		slot->context = context;
+		slot->refcount = 1;
+		enc->shared_dev = slot.get();
+		enc->device = device;
+		enc->context = context;
+		g_amf_pool.push_back(std::move(slot));
+	}
+
 	return true;
 
 } catch (const HRError &err) {
@@ -402,6 +568,7 @@ static void add_output_tex(amf_texencode *enc, ComPtr<ID3D11Texture2D> &output_t
 	if (FAILED(hr)) {
 		throw HRError("Failed to create texture", hr);
 	}
+	output_tex->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
 }
 
 static inline bool get_available_tex(amf_texencode *enc, ComPtr<ID3D11Texture2D> &output_tex)
@@ -848,11 +1015,19 @@ try {
 
 	/* ------------------------------------ */
 	/* copy to output tex                   */
-
-	km->AcquireSync(lock_key, INFINITE);
-	context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
-	context->Flush();
-	km->ReleaseSync(*next_key);
+	/* Serialize immediate-context copy when sharing 1 D3D11 device across
+	 * tracks, and skip redundant context->Flush() since ReleaseSync()
+	 * already flushes the D3D11 command queue to WDDM. */
+	if (enc->shared_dev) {
+		std::scoped_lock lock(enc->shared_dev->ctx_lock);
+		km->AcquireSync(lock_key, INFINITE);
+		context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
+		km->ReleaseSync(*next_key);
+	} else {
+		km->AcquireSync(lock_key, INFINITE);
+		context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
+		km->ReleaseSync(*next_key);
+	}
 
 	/* ------------------------------------ */
 	/* map output tex to amf surface        */
