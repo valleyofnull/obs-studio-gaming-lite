@@ -19,6 +19,8 @@
 #include "obs-ffmpeg-formats.h"
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "util/windows/win-version.h"
 #endif
 
@@ -970,9 +972,18 @@ static bool replay_buffer_start(void *data)
 		return false;
 
 	obs_data_t *s = obs_output_get_settings(stream->output);
-	stream->max_time = obs_data_get_int(s, "max_time_sec") * 1000000LL;
+	int64_t max_time_sec = obs_data_get_int(s, "max_time_sec");
+	stream->max_time = max_time_sec * 1000000LL;
 	stream->max_size = obs_data_get_int(s, "max_size_mb") * (1024 * 1024);
 	obs_data_release(s);
+
+	/* Pre-reserve packet ring buffer to avoid repeated reallocs/copies as buffer fills */
+	if (max_time_sec > 0) {
+		size_t est_packets = (size_t)max_time_sec * 128;
+		if (est_packets > 65536)
+			est_packets = 65536;
+		deque_reserve(&stream->packets, est_packets * sizeof(struct encoder_packet));
+	}
 
 	os_atomic_set_bool(&stream->active, true);
 	os_atomic_set_bool(&stream->capturing, true);
@@ -1031,51 +1042,104 @@ static inline void purge(struct ffmpeg_muxer *stream)
 static inline void replay_buffer_purge(struct ffmpeg_muxer *stream, struct encoder_packet *pkt)
 {
 	if (stream->max_size) {
-		if (!stream->packets.size || stream->keyframes <= 2)
-			return;
-
-		while ((stream->cur_size + (int64_t)pkt->size) > stream->max_size)
+		while (stream->packets.size && stream->keyframes > 2 &&
+		       (stream->cur_size + (int64_t)pkt->size) > stream->max_size)
 			purge(stream);
 	}
 
-	if (!stream->packets.size || stream->keyframes <= 2)
-		return;
-
-	while ((pkt->dts_usec - stream->cur_time) > stream->max_time)
+	while (stream->packets.size && stream->keyframes > 2 && (pkt->dts_usec - stream->cur_time) > stream->max_time)
 		purge(stream);
 }
 
-static void insert_packet(mux_packets_t *packets, struct encoder_packet *packet, int64_t video_offset,
-			  int64_t *audio_offsets, int64_t video_pts_offset, int64_t *audio_dts_offsets)
+/* Stable O(N log N) bottom-up merge sort by dts_usec with O(N) already-sorted fast-path.
+ * Runs exclusively on the background replay_buffer_mux_thread (never on the live encoder thread). */
+static void replay_buffer_sort_packets(mux_packets_t *packets)
 {
-	struct encoder_packet pkt;
-	size_t idx;
+	const size_t n = packets->num;
+	if (n < 2)
+		return;
 
-	obs_encoder_packet_ref(&pkt, packet);
+	struct encoder_packet *arr = packets->array;
 
-	if (pkt.type == OBS_ENCODER_VIDEO) {
-		pkt.dts_usec -= video_offset;
-		pkt.dts -= video_pts_offset;
-		pkt.pts -= video_pts_offset;
-	} else {
-		pkt.dts_usec -= audio_offsets[pkt.track_idx];
-		pkt.dts -= audio_dts_offsets[pkt.track_idx];
-		pkt.pts -= audio_dts_offsets[pkt.track_idx];
-	}
-
-	for (idx = packets->num; idx > 0; idx--) {
-		struct encoder_packet *p = packets->array + (idx - 1);
-		if (p->dts_usec < pkt.dts_usec)
+	/* Fast-path: check if already non-decreasing (common case for OBS interleaved streams) */
+	bool sorted = true;
+	for (size_t i = 1; i < n; i++) {
+		if (arr[i].dts_usec < arr[i - 1].dts_usec) {
+			sorted = false;
 			break;
+		}
+	}
+	if (sorted)
+		return;
+
+	struct encoder_packet *tmp = bmalloc(n * sizeof(struct encoder_packet));
+	struct encoder_packet *src = arr;
+	struct encoder_packet *dst = tmp;
+
+	for (size_t width = 1; width < n; width *= 2) {
+		for (size_t left = 0; left < n; left += 2 * width) {
+			size_t mid = left + width;
+			if (mid > n)
+				mid = n;
+			size_t right = left + 2 * width;
+			if (right > n)
+				right = n;
+
+			size_t i = left;
+			size_t j = mid;
+			size_t k = left;
+			while (i < mid && j < right) {
+				if (src[i].dts_usec <= src[j].dts_usec)
+					dst[k++] = src[i++];
+				else
+					dst[k++] = src[j++];
+			}
+			while (i < mid)
+				dst[k++] = src[i++];
+			while (j < right)
+				dst[k++] = src[j++];
+		}
+		struct encoder_packet *swap = src;
+		src = dst;
+		dst = swap;
 	}
 
-	da_insert(*packets, idx, &pkt);
+	if (src != arr)
+		memcpy(arr, src, n * sizeof(struct encoder_packet));
+	bfree(tmp);
+}
+
+#define REPLAY_PIPE_BATCH_SIZE (1024 * 1024)
+
+static bool replay_pipe_flush(struct ffmpeg_muxer *stream, uint8_t *buf, size_t *used)
+{
+	if (*used == 0)
+		return true;
+	size_t written = os_process_pipe_write(stream->pipe, buf, *used);
+	if (written != *used) {
+		warn("os_process_pipe_write failed during replay save (%zu/%zu bytes)", written, *used);
+		*used = 0;
+		return false;
+	}
+	*used = 0;
+	return true;
 }
 
 static void *replay_buffer_mux_thread(void *data)
 {
 	struct ffmpeg_muxer *stream = data;
 	bool error = false;
+	size_t released = 0;
+	uint8_t *batch_buf = NULL;
+	size_t batch_used = 0;
+
+#ifdef _WIN32
+	/* Keep replay disk dump below game/render/encoder thread priority */
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+
+	/* Sort snapshot off the live encoder thread */
+	replay_buffer_sort_packets(&stream->mux_packets);
 
 	start_pipe(stream, stream->path.array);
 
@@ -1091,23 +1155,65 @@ static void *replay_buffer_mux_thread(void *data)
 		goto error;
 	}
 
+	/* Batch packet headers + payloads into 1 MB chunks to cut WriteFile syscalls ~200x-500x */
+	batch_buf = bmalloc(REPLAY_PIPE_BATCH_SIZE);
+
 	for (size_t i = 0; i < stream->mux_packets.num; i++) {
 		struct encoder_packet *pkt = &stream->mux_packets.array[i];
-		if (!write_packet(stream, pkt)) {
-			warn("Could not write packet for file '%s'", stream->path.array);
-			error = true;
-			goto error;
+		const bool is_video = pkt->type == OBS_ENCODER_VIDEO;
+		struct ffm_packet_info info = {.pts = pkt->pts,
+					       .dts = pkt->dts,
+					       .size = (uint32_t)pkt->size,
+					       .index = (int)pkt->track_idx,
+					       .type = is_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO,
+					       .keyframe = pkt->keyframe};
+
+		const size_t total_len = sizeof(info) + pkt->size;
+		if (total_len > REPLAY_PIPE_BATCH_SIZE) {
+			if (!replay_pipe_flush(stream, batch_buf, &batch_used)) {
+				error = true;
+				goto error;
+			}
+			if (os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info)) != sizeof(info) ||
+			    os_process_pipe_write(stream->pipe, pkt->data, pkt->size) != pkt->size) {
+				warn("Could not write packet for file '%s'", stream->path.array);
+				error = true;
+				goto error;
+			}
+		} else {
+			if (batch_used + total_len > REPLAY_PIPE_BATCH_SIZE) {
+				if (!replay_pipe_flush(stream, batch_buf, &batch_used)) {
+					error = true;
+					goto error;
+				}
+			}
+			memcpy(batch_buf + batch_used, &info, sizeof(info));
+			batch_used += sizeof(info);
+			if (pkt->size > 0) {
+				memcpy(batch_buf + batch_used, pkt->data, pkt->size);
+				batch_used += pkt->size;
+			}
 		}
+
+		stream->total_bytes += pkt->size;
 		obs_encoder_packet_release(pkt);
+		released = i + 1;
+	}
+
+	if (!replay_pipe_flush(stream, batch_buf, &batch_used)) {
+		error = true;
+		goto error;
 	}
 
 	info("Wrote replay buffer to '%s'", stream->path.array);
 
 error:
+	bfree(batch_buf);
 	os_process_pipe_destroy(stream->pipe);
 	stream->pipe = NULL;
 	if (error) {
-		for (size_t i = 0; i < stream->mux_packets.num; i++)
+		/* Only release packets that have NOT been released yet (prevents double-free) */
+		for (size_t i = released; i < stream->mux_packets.num; i++)
 			obs_encoder_packet_release(&stream->mux_packets.array[i]);
 	}
 	da_free(stream->mux_packets);
@@ -1129,9 +1235,8 @@ static void replay_buffer_save(struct ffmpeg_muxer *stream)
 
 	da_reserve(stream->mux_packets, num_packets);
 
-	/* ---------------------------- */
-	/* reorder packets */
-
+	/* O(N) zero-sort snapshot on the live encoder thread (sorting runs off-thread
+	 * in replay_buffer_mux_thread to prevent mid-game save stutters). */
 	bool found_video = false;
 	bool found_audio[MAX_AUDIO_MIXES] = {0};
 	int64_t video_offset = 0;
@@ -1140,25 +1245,31 @@ static void replay_buffer_save(struct ffmpeg_muxer *stream)
 	int64_t audio_dts_offsets[MAX_AUDIO_MIXES] = {0};
 
 	for (size_t i = 0; i < num_packets; i++) {
-		struct encoder_packet *pkt;
-		pkt = deque_data(&stream->packets, i * size);
+		struct encoder_packet *src_pkt = deque_data(&stream->packets, i * size);
+		struct encoder_packet pkt;
+		obs_encoder_packet_ref(&pkt, src_pkt);
 
-		if (pkt->type == OBS_ENCODER_VIDEO) {
+		if (pkt.type == OBS_ENCODER_VIDEO) {
 			if (!found_video) {
-				video_pts_offset = pkt->pts;
-				video_offset = video_pts_offset * 1000000 / pkt->timebase_den;
+				video_pts_offset = pkt.pts;
+				video_offset = video_pts_offset * 1000000 / pkt.timebase_den;
 				found_video = true;
 			}
+			pkt.dts_usec -= video_offset;
+			pkt.dts -= video_pts_offset;
+			pkt.pts -= video_pts_offset;
 		} else {
-			if (!found_audio[pkt->track_idx]) {
-				found_audio[pkt->track_idx] = true;
-				audio_offsets[pkt->track_idx] = pkt->dts_usec;
-				audio_dts_offsets[pkt->track_idx] = pkt->dts;
+			if (!found_audio[pkt.track_idx]) {
+				found_audio[pkt.track_idx] = true;
+				audio_offsets[pkt.track_idx] = pkt.dts_usec;
+				audio_dts_offsets[pkt.track_idx] = pkt.dts;
 			}
+			pkt.dts_usec -= audio_offsets[pkt.track_idx];
+			pkt.dts -= audio_dts_offsets[pkt.track_idx];
+			pkt.pts -= audio_dts_offsets[pkt.track_idx];
 		}
 
-		insert_packet(&stream->mux_packets, pkt, video_offset, audio_offsets, video_pts_offset,
-			      audio_dts_offsets);
+		da_push_back(stream->mux_packets, &pkt);
 	}
 
 	calldata_t cd = {0};
@@ -1173,6 +1284,9 @@ static void replay_buffer_save(struct ffmpeg_muxer *stream)
 	stream->mux_thread_joinable = pthread_create(&stream->mux_thread, NULL, replay_buffer_mux_thread, stream) == 0;
 	if (!stream->mux_thread_joinable) {
 		warn("Failed to create muxer thread");
+		for (size_t i = 0; i < stream->mux_packets.num; i++)
+			obs_encoder_packet_release(&stream->mux_packets.array[i]);
+		da_free(stream->mux_packets);
 		os_atomic_set_bool(&stream->muxing, false);
 	}
 }

@@ -1165,6 +1165,8 @@ int main(int argc, char *argv[])
 
 	_setmode(_fileno(stdin), O_BINARY);
 #endif
+	/* 256 KB stdin buffer cuts ReadFile syscalls ~64x during Replay Buffer dumps */
+	setvbuf(stdin, NULL, _IOFBF, 262144);
 	setvbuf(stderr, NULL, _IONBF, 0);
 
 	ret = ffmpeg_mux_init(&ffm, argc, argv);
