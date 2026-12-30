@@ -1646,11 +1646,31 @@ bool OBSBasic::nativeEvent(const QByteArray &, void *message, qintptr *)
 		for (OBSQTDisplay *const display : findChildren<OBSQTDisplay *>()) {
 			display->OnMove();
 		}
+		if (ui && ui->menubar) {
+			ui->menubar->update();
+		}
+		break;
+	case WM_EXITSIZEMOVE:
+	case WM_DPICHANGED:
+		if (ui && ui->menubar) {
+			QPointer<QMenuBar> mb = ui->menubar;
+			QTimer::singleShot(0, this, [mb]() {
+				if (mb) {
+					mb->updateGeometry();
+					mb->update();
+				}
+			});
+		}
 		break;
 	case WM_DISPLAYCHANGE:
 		for (OBSQTDisplay *const display : findChildren<OBSQTDisplay *>()) {
 			display->OnDisplayChange();
 		}
+		if (ui && ui->menubar) {
+			ui->menubar->updateGeometry();
+			ui->menubar->update();
+		}
+		break;
 	}
 #else
 	UNUSED_PARAMETER(message);
