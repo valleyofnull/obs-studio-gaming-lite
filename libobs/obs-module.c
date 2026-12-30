@@ -497,22 +497,20 @@ static bool module_is_restricted(obs_module_t *module)
 	for (size_t i = 0; i < restricted_modules_count; ++i) {
 		if (strcmp(module->mod_name, restricted_modules[i].name) == 0) {
 			if (!module->metadata) {
-				/* Plugins in the restricted list with no manifest file whatsoever are old enough we block them */
-				blog(LOG_WARNING, "Module '%s' is restricted due to outdated version",
+				/* Warn without blocking legacy/portable third-party installs (e.g. SE.Live, Aitum) */
+				blog(LOG_WARNING,
+				     "Module '%s' has no OBS 33 manifest (legacy install); allowing load in OBS Lite",
 				     module->mod_name);
-
-				return true;
 			} else {
-				/* Check module version in metadata */
 				const char *version = obs_get_module_version(module);
 				const semantic_version_t parsed_version = parse_semantic_version(version);
 				const semantic_version_t min_version = restricted_modules[i].min_version;
 
 				if (semantic_version_compare(parsed_version, min_version) < 0) {
-					blog(LOG_WARNING, "Module '%s' is restricted due to outdated version: %s",
-					     module->mod_name, version);
-
-					return true;
+					blog(LOG_WARNING,
+					     "Module '%s' version '%s' is older than upstream minimum (%d.%d.%d); allowing load in OBS Lite",
+					     module->mod_name, version ? version : "unknown", min_version.major,
+					     min_version.minor, min_version.patch);
 				}
 			}
 
