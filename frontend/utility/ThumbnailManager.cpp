@@ -69,8 +69,8 @@ std::optional<QPixmap> ThumbnailManager::ThumbnailCache::get(const std::string &
 ThumbnailManager::ThumbnailManager(QObject *parent) : QObject(parent)
 {
 	elapsedTimer.start();
+	updateTimer.setTimerType(Qt::CoarseTimer);
 	connect(&updateTimer, &QTimer::timeout, this, &ThumbnailManager::updateTick);
-	updateTickInterval(kMinimumThumbnailUpdateInterval);
 
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_destroy", &ThumbnailManager::obsSourceRemoved,
 				    this);
@@ -115,6 +115,9 @@ void ThumbnailManager::createThumbnailItem(const std::string &uuid)
 		updateTickInterval(kMinimumThumbnailUpdateInterval);
 	} else {
 		updateQueue.emplace_back(uuid);
+		if (!updateTimer.isActive()) {
+			updateTickInterval(kThumbnailUpdateInterval);
+		}
 	}
 
 	connect(item, &ThumbnailItem::noViewsRemaining, this, [this, uuid]() { deleteItemById(uuid); });
@@ -144,7 +147,7 @@ void ThumbnailManager::obsSourceRemoved(void *data, calldata_t *params)
 
 void ThumbnailManager::updateTickInterval(int newInterval)
 {
-	if (updateTimer.interval() != newInterval) {
+	if (!updateTimer.isActive() || updateTimer.interval() != newInterval) {
 		elapsedTimer.restart();
 		updateTimer.start(newInterval);
 	}
@@ -153,6 +156,7 @@ void ThumbnailManager::updateTickInterval(int newInterval)
 void ThumbnailManager::updateNextItem(size_t cycleDepth)
 {
 	if (thumbnailList.empty()) {
+		updateTimer.stop();
 		return;
 	}
 
@@ -228,9 +232,14 @@ void ThumbnailManager::addToPriorityQueue(const std::string &uuid, bool immediat
 		qint64 elapsed = elapsedTimer.elapsed();
 		if (elapsed > kMinimumThumbnailUpdateInterval) {
 			updateTick();
+		} else if (!updateTimer.isActive() && !thumbnailList.empty()) {
+			updateTickInterval(kMinimumThumbnailUpdateInterval);
 		}
 	} else {
 		priorityQueue.emplace_back(uuid);
+		if (!updateTimer.isActive() && !thumbnailList.empty()) {
+			updateTickInterval(kMinimumThumbnailUpdateInterval);
+		}
 	}
 }
 
@@ -264,5 +273,8 @@ void ThumbnailManager::deleteItemById(const std::string &uuid)
 		}
 
 		thumbnailList.erase(uuid);
+		if (thumbnailList.empty()) {
+			updateTimer.stop();
+		}
 	}
 }

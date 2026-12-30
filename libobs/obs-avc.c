@@ -93,6 +93,7 @@ void obs_parse_avc_packet(struct encoder_packet *avc_packet, const struct encode
 	long ref = 1;
 
 	array_output_serializer_init(&s, &output);
+	da_reserve(output.bytes, sizeof(ref) + src->size + 64);
 	*avc_packet = *src;
 
 	serialize(&s, &ref, sizeof(ref));

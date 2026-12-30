@@ -106,8 +106,9 @@ static inline void darray_ensure_capacity(const size_t element_size, struct darr
 		new_cap = new_size;
 	ptr = bmalloc(element_size * new_cap);
 	if (dst->array) {
-		if (dst->capacity)
-			memcpy(ptr, dst->array, element_size * dst->capacity);
+		size_t copy_num = dst->num < dst->capacity ? dst->num : dst->capacity;
+		if (copy_num)
+			memcpy(ptr, dst->array, element_size * copy_num);
 
 		bfree(dst->array);
 	}
@@ -147,15 +148,21 @@ static inline void darray_copy(const size_t element_size, struct darray *dst, co
 	if (da->num == 0) {
 		darray_free(dst);
 	} else {
-		darray_resize(element_size, dst, da->num);
+		dst->num = 0;
+		darray_ensure_capacity(element_size, dst, da->num);
+		dst->num = da->num;
 		memcpy(dst->array, da->array, element_size * da->num);
 	}
 }
 
 static inline void darray_copy_array(const size_t element_size, struct darray *dst, const void *array, const size_t num)
 {
-	darray_resize(element_size, dst, num);
-	memcpy(dst->array, array, element_size * dst->num);
+	dst->num = 0;
+	if (!num)
+		return;
+	darray_ensure_capacity(element_size, dst, num);
+	dst->num = num;
+	memcpy(dst->array, array, element_size * num);
 }
 
 static inline void darray_move(struct darray *dst, struct darray *src)
@@ -211,7 +218,8 @@ static inline size_t darray_push_back_array(const size_t element_size, struct da
 		return dst->num;
 
 	old_num = dst->num;
-	darray_resize(element_size, dst, dst->num + num);
+	darray_ensure_capacity(element_size, dst, old_num + num);
+	dst->num = old_num + num;
 	memcpy(darray_item(element_size, dst, old_num), array, element_size * num);
 
 	return old_num;

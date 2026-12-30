@@ -87,26 +87,27 @@ static inline void s_w8(struct serializer *s, uint8_t u8)
 
 static inline void s_wl16(struct serializer *s, uint16_t u16)
 {
-	s_w8(s, (uint8_t)u16);
-	s_w8(s, u16 >> 8);
+	uint8_t b[2] = {(uint8_t)u16, (uint8_t)(u16 >> 8)};
+	s_write(s, b, 2);
 }
 
 static inline void s_wl24(struct serializer *s, uint32_t u24)
 {
-	s_w8(s, (uint8_t)u24);
-	s_wl16(s, (uint16_t)(u24 >> 8));
+	uint8_t b[3] = {(uint8_t)u24, (uint8_t)(u24 >> 8), (uint8_t)(u24 >> 16)};
+	s_write(s, b, 3);
 }
 
 static inline void s_wl32(struct serializer *s, uint32_t u32)
 {
-	s_wl16(s, (uint16_t)u32);
-	s_wl16(s, (uint16_t)(u32 >> 16));
+	uint8_t b[4] = {(uint8_t)u32, (uint8_t)(u32 >> 8), (uint8_t)(u32 >> 16), (uint8_t)(u32 >> 24)};
+	s_write(s, b, 4);
 }
 
 static inline void s_wl64(struct serializer *s, uint64_t u64)
 {
-	s_wl32(s, (uint32_t)u64);
-	s_wl32(s, (uint32_t)(u64 >> 32));
+	uint8_t b[8] = {(uint8_t)u64,         (uint8_t)(u64 >> 8),  (uint8_t)(u64 >> 16), (uint8_t)(u64 >> 24),
+			(uint8_t)(u64 >> 32), (uint8_t)(u64 >> 40), (uint8_t)(u64 >> 48), (uint8_t)(u64 >> 56)};
+	s_write(s, b, 8);
 }
 
 static inline void s_wlf(struct serializer *s, float f)
@@ -121,26 +122,27 @@ static inline void s_wld(struct serializer *s, double d)
 
 static inline void s_wb16(struct serializer *s, uint16_t u16)
 {
-	s_w8(s, u16 >> 8);
-	s_w8(s, (uint8_t)u16);
+	uint8_t b[2] = {(uint8_t)(u16 >> 8), (uint8_t)u16};
+	s_write(s, b, 2);
 }
 
 static inline void s_wb24(struct serializer *s, uint32_t u24)
 {
-	s_wb16(s, (uint16_t)(u24 >> 8));
-	s_w8(s, (uint8_t)u24);
+	uint8_t b[3] = {(uint8_t)(u24 >> 16), (uint8_t)(u24 >> 8), (uint8_t)u24};
+	s_write(s, b, 3);
 }
 
 static inline void s_wb32(struct serializer *s, uint32_t u32)
 {
-	s_wb16(s, (uint16_t)(u32 >> 16));
-	s_wb16(s, (uint16_t)u32);
+	uint8_t b[4] = {(uint8_t)(u32 >> 24), (uint8_t)(u32 >> 16), (uint8_t)(u32 >> 8), (uint8_t)u32};
+	s_write(s, b, 4);
 }
 
 static inline void s_wb64(struct serializer *s, uint64_t u64)
 {
-	s_wb32(s, (uint32_t)(u64 >> 32));
-	s_wb32(s, (uint32_t)u64);
+	uint8_t b[8] = {(uint8_t)(u64 >> 56), (uint8_t)(u64 >> 48), (uint8_t)(u64 >> 40), (uint8_t)(u64 >> 32),
+			(uint8_t)(u64 >> 24), (uint8_t)(u64 >> 16), (uint8_t)(u64 >> 8),  (uint8_t)u64};
+	s_write(s, b, 8);
 }
 
 static inline void s_wbf(struct serializer *s, float f)

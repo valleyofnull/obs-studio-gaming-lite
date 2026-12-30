@@ -18,6 +18,10 @@
 #include "graphics/vec4.h"
 #include "obs.h"
 #include "obs-internal.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 bool obs_display_init(struct obs_display *display, const struct gs_init_data *graphics_data)
 {
@@ -45,6 +49,9 @@ bool obs_display_init(struct obs_display *display, const struct gs_init_data *gr
 		display->cy = cy;
 		display->next_cx = cx;
 		display->next_cy = cy;
+#ifdef _WIN32
+		display->window_hwnd = graphics_data->window.hwnd;
+#endif
 	}
 
 	if (pthread_mutex_init(&display->draw_callbacks_mutex, NULL) != 0) {
@@ -241,6 +248,84 @@ static inline bool render_display_begin(struct obs_display *display, uint32_t cx
 static inline void render_display_end()
 {
 	gs_end_scene();
+}
+
+#ifdef _WIN32
+static bool is_display_window_occluded(struct obs_display *display, uint64_t now_ns)
+{
+	if (!display->window_hwnd)
+		return false;
+
+	if (display->last_occlusion_check_ns && (now_ns - display->last_occlusion_check_ns) < 100000000ULL)
+		return display->cached_occluded;
+
+	display->last_occlusion_check_ns = now_ns;
+	HWND root = GetAncestor((HWND)display->window_hwnd, GA_ROOT);
+	if (!root) {
+		display->cached_occluded = false;
+		return false;
+	}
+	if (!IsWindowVisible(root) || IsIconic(root)) {
+		display->cached_occluded = true;
+		return true;
+	}
+
+	HWND fg = GetForegroundWindow();
+	if (fg && fg != root && !IsChild(root, fg) && IsWindowVisible(fg) && !IsIconic(fg)) {
+		LONG_PTR fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+		LONG_PTR root_ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+		if (!(fg_ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) &&
+		    (!(root_ex & WS_EX_TOPMOST) || (fg_ex & WS_EX_TOPMOST))) {
+			RECT fg_rc, root_rc;
+			if (GetWindowRect(fg, &fg_rc) && GetWindowRect(root, &root_rc) &&
+			    fg_rc.left <= root_rc.left && fg_rc.top <= root_rc.top &&
+			    fg_rc.right >= root_rc.right && fg_rc.bottom >= root_rc.bottom) {
+				display->cached_occluded = true;
+				return true;
+			}
+		}
+	}
+
+	display->cached_occluded = false;
+	return false;
+}
+#endif
+
+bool obs_any_display_will_render(uint64_t now_ns)
+{
+	if (os_atomic_load_long(&obs->data.enabled_displays) <= 0)
+		return false;
+
+	bool any = false;
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	struct obs_display *d = obs->data.first_display;
+	while (d) {
+		if (d->enabled) {
+#ifdef _WIN32
+			if (is_display_window_occluded(d, now_ns)) {
+				d = d->next;
+				continue;
+			}
+#endif
+			pthread_mutex_lock(&d->draw_info_mutex);
+			const uint32_t max_fps = d->max_fps;
+			const bool dirty = d->update_color_space || d->cx != d->next_cx || d->cy != d->next_cy;
+			pthread_mutex_unlock(&d->draw_info_mutex);
+
+			if (dirty || max_fps == 0 || !d->last_render_ns) {
+				any = true;
+				break;
+			}
+			const uint64_t min_interval = 1000000000ULL / (uint64_t)max_fps;
+			if ((now_ns - d->last_render_ns + 1000000ULL) >= min_interval) {
+				any = true;
+				break;
+			}
+		}
+		d = d->next;
+	}
+	pthread_mutex_unlock(&obs->data.displays_mutex);
+	return any;
 }
 
 void render_display(struct obs_display *display)

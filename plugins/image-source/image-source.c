@@ -152,6 +152,8 @@ static void image_source_hide(void *data)
 {
 	struct image_source *context = data;
 
+	context->last_time = 0;
+
 	if (!context->persistent && !context->manual_load)
 		image_source_unload(context);
 }
@@ -255,6 +257,7 @@ static void restart_gif(void *data)
 		context->image.cur_frame = 0;
 		context->image.cur_loop = 0;
 		context->image.cur_time = 0;
+		context->last_time = 0;
 
 		obs_enter_graphics();
 		gs_image_file_ex_update_texture(&context->image);
@@ -299,13 +302,14 @@ static void image_source_tick(void *data, float seconds)
 	if (showing && context->image.is_animated_gif) {
 		uint64_t cur_time = obs_get_video_frame_time();
 
-		if (!context->last_time)
-			context->last_time = cur_time;
-
 		if (context->restart_gif)
 			restart_gif(context);
 
+		if (!context->last_time)
+			context->last_time = cur_time;
+
 		uint64_t elapsed = cur_time - context->last_time;
+		context->last_time = cur_time;
 		bool updated = gs_image_file_ex_tick(&context->image, elapsed);
 
 		if (updated) {
@@ -313,6 +317,8 @@ static void image_source_tick(void *data, float seconds)
 			gs_image_file_ex_update_texture(&context->image);
 			obs_leave_graphics();
 		}
+	} else {
+		context->last_time = 0;
 	}
 }
 

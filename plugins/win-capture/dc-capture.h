@@ -22,6 +22,10 @@ struct dc_capture {
 	bool cursor_captured;
 	bool cursor_hidden;
 	CURSORINFO ci;
+	HCURSOR last_cursor;
+	HICON cached_icon;
+	int cursor_xhotspot;
+	int cursor_yhotspot;
 
 	bool valid;
 };

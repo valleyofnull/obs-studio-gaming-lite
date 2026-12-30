@@ -84,6 +84,8 @@ struct expander_data {
 	size_t sample_rate;
 	float envelope[MAX_AUDIO_CHANNELS];
 	float slope;
+	float rmscoef;
+	float inv_rmscoef;
 	int detector;
 	float runave[MAX_AUDIO_CHANNELS];
 	bool is_gate;
@@ -211,6 +213,8 @@ static void expander_update(void *data, obs_data_t *s)
 	cd->num_channels = num_channels;
 	cd->sample_rate = sample_rate;
 	cd->slope = 1.0f - cd->ratio;
+	cd->rmscoef = exp2f(-100.0f / (float)sample_rate);
+	cd->inv_rmscoef = 1.0f - cd->rmscoef;
 	cd->knee = knee;
 
 	const char *detect_mode = obs_data_get_string(s, S_DETECTOR);
@@ -276,101 +280,36 @@ static void analyze_envelope(struct expander_data *cd, float **samples, const ui
 {
 	if (cd->envelope_buf_len < num_samples)
 		resize_env_buffer(cd, num_samples);
-	if (cd->runaverage_len < num_samples)
-		resize_runaverage_buffer(cd, num_samples);
-	if (cd->env_in_len < num_samples)
-		resize_env_in_buffer(cd, num_samples);
 
-	// 10 ms RMS window
-	const float rmscoef = exp2f(-100.0f / cd->sample_rate);
-
-	for (int i = 0; i < MAX_AUDIO_CHANNELS; i++) {
-		memset(cd->envelope_buf[i], 0, num_samples * sizeof(cd->envelope_buf[i][0]));
-		memset(cd->runaverage[i], 0, num_samples * sizeof(cd->runaverage[i][0]));
-	}
-	memset(cd->env_in, 0, num_samples * sizeof(cd->env_in[0]));
+	const float rmscoef = cd->rmscoef;
+	const float inv_rmscoef = cd->inv_rmscoef;
+	const int detector = cd->detector;
 
 	for (size_t chan = 0; chan < cd->num_channels; ++chan) {
 		if (!samples[chan])
 			continue;
 
+		const float *chan_samples = samples[chan];
 		float *envelope_buf = cd->envelope_buf[chan];
-		float *runave = cd->runaverage[chan];
-		float *env_in = cd->env_in;
 
-		if (cd->detector == RMS_DETECT) {
-			runave[0] = rmscoef * cd->runave[chan] + (1 - rmscoef) * powf(samples[chan][0], 2.0f);
-			env_in[0] = sqrtf(fmaxf(runave[0], 0));
-			for (uint32_t i = 1; i < num_samples; ++i) {
-				runave[i] = rmscoef * runave[i - 1] + (1 - rmscoef) * powf(samples[chan][i], 2.0f);
-				env_in[i] = sqrtf(runave[i]);
-			}
-		} else if (cd->detector == PEAK_DETECT) {
+		if (detector == RMS_DETECT) {
+			/* Store mean-square directly (10*log10f(r) == 20*log10f(sqrtf(r)), zero sqrtf/powf) */
+			float r = cd->runave[chan];
 			for (uint32_t i = 0; i < num_samples; ++i) {
-				runave[i] = powf(samples[chan][i], 2);
-				env_in[i] = fabsf(samples[chan][i]);
+				const float s = chan_samples[i];
+				r = rmscoef * r + inv_rmscoef * (s * s);
+				if (r < 1e-14f)
+					r = 0.0f;
+				envelope_buf[i] = r;
 			}
+			cd->runave[chan] = r;
+			cd->envelope[chan] = r;
+		} else if (detector == PEAK_DETECT) {
+			for (uint32_t i = 0; i < num_samples; ++i)
+				envelope_buf[i] = fabsf(chan_samples[i]);
+			cd->envelope[chan] = envelope_buf[num_samples - 1];
 		}
-
-		cd->runave[chan] = runave[num_samples - 1];
-		for (uint32_t i = 0; i < num_samples; ++i)
-			envelope_buf[i] = fmaxf(envelope_buf[i], env_in[i]);
-		cd->envelope[chan] = cd->envelope_buf[chan][num_samples - 1];
 	}
-}
-
-static inline void process_sample(size_t idx, float *samples, float *env_buf, float *gain_db, bool is_upwcomp,
-				  float channel_gain, float threshold, float slope, float attack_gain,
-				  float inv_attack_gain, float release_gain, float inv_release_gain, float output_gain,
-				  float knee)
-{
-	/* --------------------------------- */
-	/* gain stage of expansion           */
-
-	float env_db = mul_to_db(env_buf[idx]);
-	float diff = threshold - env_db;
-
-	if (is_upwcomp && env_db <= (threshold - 60.0f) / 2)
-		diff = env_db + 60.0f > 0 ? env_db + 60.0f : 0.0f;
-
-	float gain = 0.0f;
-	float prev_gain = 0.0f;
-	// Note that the gain is always >= 0 for the upward compressor
-	// but is always <=0 for the expander.
-	if (is_upwcomp) {
-		prev_gain = idx > 0 ? fmaxf(gain_db[idx - 1], 0) : fmaxf(channel_gain, 0);
-		// gain above knee (included for clarity):
-		if (env_db >= threshold + knee / 2)
-			gain = 0.0f;
-		// gain below knee:
-		if (threshold - knee / 2 >= env_db)
-			gain = slope * diff;
-		// gain in knee:
-		if (env_db > threshold - knee / 2 && threshold + knee / 2 > env_db)
-			gain = slope * powf(diff + knee / 2, 2) / (2.0f * knee);
-	} else {
-		prev_gain = idx > 0 ? gain_db[idx - 1] : channel_gain;
-		gain = diff > 0.0f ? fmaxf(slope * diff, -60.0f) : 0.0f;
-	}
-
-	/* --------------------------------- */
-	/* ballistics (attack/release)       */
-
-	if (gain > prev_gain)
-		gain_db[idx] = attack_gain * prev_gain + inv_attack_gain * gain;
-	else
-		gain_db[idx] = release_gain * prev_gain + inv_release_gain * gain;
-
-	/* --------------------------------- */
-	/* output                            */
-
-	if (!is_upwcomp) {
-		gain = db_to_mul(fminf(0, gain_db[idx]));
-	} else {
-		gain = db_to_mul(gain_db[idx]);
-	}
-
-	samples[idx] *= gain * output_gain;
 }
 
 // gain stage and ballistics in dB domain
@@ -384,25 +323,64 @@ static inline void process_expansion(struct expander_data *cd, float **samples, 
 	const float slope = cd->slope;
 	const float output_gain = cd->output_gain;
 	const bool is_upwcomp = cd->is_upwcomp;
+	const bool is_rms = (cd->detector == RMS_DETECT);
 	const float knee = cd->knee;
-
-	if (cd->gain_db_len < num_samples)
-		resize_gain_db_buffer(cd, num_samples);
-
-	for (size_t i = 0; i < cd->num_channels; i++)
-		memset(cd->gain_db[i], 0, num_samples * sizeof(cd->gain_db[i][0]));
+	const float half_knee = knee * 0.5f;
+	const float inv_two_knee = knee > 0.0f ? (1.0f / (2.0f * knee)) : 0.0f;
+	const float upw_floor = (threshold - 60.0f) * 0.5f;
 
 	for (size_t chan = 0; chan < cd->num_channels; chan++) {
 		float *channel_samples = samples[chan];
-		float *env_buf = cd->envelope_buf[chan];
-		float *gain_db = cd->gain_db[chan];
-		float channel_gain = cd->gain_db_buf[chan];
+		if (!channel_samples)
+			continue;
 
-		for (size_t i = 0; i < num_samples; ++i) {
-			process_sample(i, channel_samples, env_buf, gain_db, is_upwcomp, channel_gain, threshold, slope,
-				       attack_gain, inv_attack_gain, release_gain, inv_release_gain, output_gain, knee);
+		const float *env_buf = cd->envelope_buf[chan];
+		float prev_gain = cd->gain_db_buf[chan];
+
+		for (uint32_t i = 0; i < num_samples; ++i) {
+			const float env_val = env_buf[i];
+			const float env_db = (env_val > 0.0f) ? (is_rms ? (10.0f * log10f(env_val)) : mul_to_db(env_val))
+							      : -INFINITY;
+			float diff = threshold - env_db;
+
+			if (is_upwcomp && env_db <= upw_floor)
+				diff = env_db + 60.0f > 0.0f ? env_db + 60.0f : 0.0f;
+
+			float target_gain = 0.0f;
+			if (is_upwcomp) {
+				if (prev_gain < 0.0f)
+					prev_gain = 0.0f;
+				if (env_db >= threshold + half_knee) {
+					target_gain = 0.0f;
+				} else if (threshold - half_knee >= env_db) {
+					target_gain = slope * diff;
+				} else {
+					const float k = diff + half_knee;
+					target_gain = slope * (k * k) * inv_two_knee;
+				}
+			} else {
+				target_gain = diff > 0.0f ? fmaxf(slope * diff, -60.0f) : 0.0f;
+			}
+
+			float cur_gain;
+			if (target_gain > prev_gain)
+				cur_gain = attack_gain * prev_gain + inv_attack_gain * target_gain;
+			else
+				cur_gain = release_gain * prev_gain + inv_release_gain * target_gain;
+
+			if (fabsf(cur_gain) < 1e-6f)
+				cur_gain = 0.0f;
+			prev_gain = cur_gain;
+
+			const float clamped_db = is_upwcomp ? cur_gain : fminf(0.0f, cur_gain);
+			if (clamped_db != 0.0f) {
+				channel_samples[i] *= db_to_mul(clamped_db) * output_gain;
+			} else if (output_gain != 1.0f) {
+				channel_samples[i] *= output_gain;
+			}
 		}
-		cd->gain_db_buf[chan] = gain_db[num_samples - 1];
+
+		cd->gain_db_buf[chan] = prev_gain;
 	}
 }
 
@@ -412,6 +390,10 @@ static struct obs_audio_data *expander_filter_audio(void *data, struct obs_audio
 
 	const uint32_t num_samples = audio->frames;
 	if (num_samples == 0)
+		return audio;
+
+	obs_source_t *parent = obs_filter_get_parent(cd->context);
+	if (parent && obs_source_muted(parent))
 		return audio;
 
 	float **samples = (float **)audio->data;

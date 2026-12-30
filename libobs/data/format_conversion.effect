@@ -331,17 +331,6 @@ void lanczos_weight6_conv(float f_neg, out float3 tap012, out float3 tap345)
 	tap345 *= sum_i;
 }
 
-float3 lanczos_row_conv(float3 u012, float3 u345, float v, float3 w012, float3 w345)
-{
-	return
-		image.Sample(def_sampler, float2(u012.x, v)).rgb * w012.x +
-		image.Sample(def_sampler, float2(u012.y, v)).rgb * w012.y +
-		image.Sample(def_sampler, float2(u012.z, v)).rgb * w012.z +
-		image.Sample(def_sampler, float2(u345.x, v)).rgb * w345.x +
-		image.Sample(def_sampler, float2(u345.y, v)).rgb * w345.y +
-		image.Sample(def_sampler, float2(u345.z, v)).rgb * w345.z;
-}
-
 float PS_Y_Lanczos(FragTex frag_in) : TARGET
 {
 	float2 pos = frag_in.uv * src_dimension;
@@ -352,19 +341,61 @@ float PS_Y_Lanczos(FragTex frag_in) : TARGET
 	lanczos_weight6_conv(f.x, rowtap012, rowtap345);
 	lanczos_weight6_conv(f.y, coltap012, coltap345);
 
-	float2 p2 = pos2 * src_dimension_i;
-	float3 u012 = float3(p2.x - 2.0 * src_dimension_i.x, p2.x - src_dimension_i.x, p2.x);
-	float3 u345 = float3(p2.x + src_dimension_i.x, p2.x + 2.0 * src_dimension_i.x, p2.x + 3.0 * src_dimension_i.x);
-	float3 v012 = float3(p2.y - 2.0 * src_dimension_i.y, p2.y - src_dimension_i.y, p2.y);
-	float3 v345 = float3(p2.y + src_dimension_i.y, p2.y + 2.0 * src_dimension_i.y, p2.y + 3.0 * src_dimension_i.y);
+	float2 uv2 = pos2 * src_dimension_i;
+	float2 uv1 = uv2 - src_dimension_i;
+	float2 uv0 = uv1 - src_dimension_i;
+	float2 uv3 = uv2 + src_dimension_i;
+	float2 uv4 = uv3 + src_dimension_i;
+	float2 uv5 = uv4 + src_dimension_i;
 
-	float3 total =
-		lanczos_row_conv(u012, u345, v012.x, rowtap012, rowtap345) * coltap012.x +
-		lanczos_row_conv(u012, u345, v012.y, rowtap012, rowtap345) * coltap012.y +
-		lanczos_row_conv(u012, u345, v012.z, rowtap012, rowtap345) * coltap012.z +
-		lanczos_row_conv(u012, u345, v345.x, rowtap012, rowtap345) * coltap345.x +
-		lanczos_row_conv(u012, u345, v345.y, rowtap012, rowtap345) * coltap345.y +
-		lanczos_row_conv(u012, u345, v345.z, rowtap012, rowtap345) * coltap345.z;
+	/* 5x5 center-merged Load+Sample kernel (identical to lanczos_scale.effect):
+	 * 16 fast 1-texel Load() + 9 bilinear Sample() instead of 36 bilinear Sample(). */
+	float u_weight_sum = rowtap012.z + rowtap345.x;
+	float u_middle = uv2.x + rowtap345.x * src_dimension_i.x / u_weight_sum;
+
+	float v_weight_sum = coltap012.z + coltap345.x;
+	float v_middle = uv2.y + coltap345.x * src_dimension_i.y / v_weight_sum;
+
+	float2 coord_limit = src_dimension - 0.5;
+	int2 coord0 = int2(max(uv0 * src_dimension, 0.5));
+	int2 coord1 = int2(max(uv1 * src_dimension, 0.5));
+	int2 coord4 = int2(min(uv4 * src_dimension, coord_limit));
+	int2 coord5 = int2(min(uv5 * src_dimension, coord_limit));
+
+	float3 row0 = image.Load(int3(coord0, 0)).rgb * rowtap012.x;
+	row0 += image.Load(int3(coord1.x, coord0.y, 0)).rgb * rowtap012.y;
+	row0 += image.Sample(def_sampler, float2(u_middle, uv0.y)).rgb * u_weight_sum;
+	row0 += image.Load(int3(coord4.x, coord0.y, 0)).rgb * rowtap345.y;
+	row0 += image.Load(int3(coord5.x, coord0.y, 0)).rgb * rowtap345.z;
+	float3 total = row0 * coltap012.x;
+
+	float3 row1 = image.Load(int3(coord0.x, coord1.y, 0)).rgb * rowtap012.x;
+	row1 += image.Load(int3(coord1.x, coord1.y, 0)).rgb * rowtap012.y;
+	row1 += image.Sample(def_sampler, float2(u_middle, uv1.y)).rgb * u_weight_sum;
+	row1 += image.Load(int3(coord4.x, coord1.y, 0)).rgb * rowtap345.y;
+	row1 += image.Load(int3(coord5.x, coord1.y, 0)).rgb * rowtap345.z;
+	total += row1 * coltap012.y;
+
+	float3 row23 = image.Sample(def_sampler, float2(uv0.x, v_middle)).rgb * rowtap012.x;
+	row23 += image.Sample(def_sampler, float2(uv1.x, v_middle)).rgb * rowtap012.y;
+	row23 += image.Sample(def_sampler, float2(u_middle, v_middle)).rgb * u_weight_sum;
+	row23 += image.Sample(def_sampler, float2(uv4.x, v_middle)).rgb * rowtap345.y;
+	row23 += image.Sample(def_sampler, float2(uv5.x, v_middle)).rgb * rowtap345.z;
+	total += row23 * v_weight_sum;
+
+	float3 row4 = image.Load(int3(coord0.x, coord4.y, 0)).rgb * rowtap012.x;
+	row4 += image.Load(int3(coord1.x, coord4.y, 0)).rgb * rowtap012.y;
+	row4 += image.Sample(def_sampler, float2(u_middle, uv4.y)).rgb * u_weight_sum;
+	row4 += image.Load(int3(coord4.x, coord4.y, 0)).rgb * rowtap345.y;
+	row4 += image.Load(int3(coord5.x, coord4.y, 0)).rgb * rowtap345.z;
+	total += row4 * coltap345.y;
+
+	float3 row5 = image.Load(int3(coord0.x, coord5.y, 0)).rgb * rowtap012.x;
+	row5 += image.Load(int3(coord1.x, coord5.y, 0)).rgb * rowtap012.y;
+	row5 += image.Sample(def_sampler, float2(u_middle, uv5.y)).rgb * u_weight_sum;
+	row5 += image.Load(int3(coord4.x, coord5.y, 0)).rgb * rowtap345.y;
+	row5 += image.Load(int3(coord5, 0)).rgb * rowtap345.z;
+	total += row5 * coltap345.z;
 
 	float3 rgb = srgb_linear_to_nonlinear(saturate(total));
 	return dot(color_vec0.xyz, rgb) + color_vec0.w;

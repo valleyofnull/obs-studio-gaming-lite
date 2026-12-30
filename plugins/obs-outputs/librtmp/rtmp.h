@@ -455,6 +455,9 @@ extern "C"
         int connect_time_ms;
         int last_error_code;
 
+        char *m_sendBuf;
+        size_t m_sendBufCap;
+
 #ifdef CRYPTO
         TLS_CTX RTMP_TLS_ctx;
 #endif

@@ -54,11 +54,14 @@ private:
 
 	bool meterActive{false};
 	bool dirtyVisual{true};
+	bool lastIdleState{true};
 	int lastPaintedPeak[MAX_AUDIO_CHANNELS]{};
 	int lastPaintedMag[MAX_AUDIO_CHANNELS]{};
 	int lastPaintedPeakHold[MAX_AUDIO_CHANNELS]{};
+	int lastPaintedInputPeakHold[MAX_AUDIO_CHANNELS]{};
 	bool lastPaintedClipping{false};
 	bool lastPaintedMuted{false};
+	bool lastPaintedDisabledColors{false};
 
 	void syncSuspendedState();
 	bool checkVisualChanged();

@@ -118,6 +118,7 @@ void obs_parse_hevc_packet(struct encoder_packet *hevc_packet, const struct enco
 	long ref = 1;
 
 	array_output_serializer_init(&s, &output);
+	da_reserve(output.bytes, sizeof(ref) + src->size + 64);
 	*hevc_packet = *src;
 
 	serialize(&s, &ref, sizeof(ref));

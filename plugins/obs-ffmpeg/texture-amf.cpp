@@ -940,12 +940,12 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 
 		res = enc->amf_encoder->SubmitInput(amf_surf);
 
+		bool input_full = false;
 		if (res == AMF_OK || res == AMF_NEED_MORE_INPUT) {
 			waiting = false;
 
 		} else if (res == AMF_INPUT_FULL) {
-			os_sleep_ms(1);
-
+			input_full = true;
 			uint64_t duration = os_gettime_ns() - ts_start;
 			constexpr uint64_t timeout = 5 * SEC_TO_NSEC;
 
@@ -959,17 +959,24 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 		/* ----------------------------------- */
 		/* query as many packets as possible   */
 
+		size_t drained = 0;
 		AMFDataPtr new_packet;
 		do {
 			res = enc->amf_encoder->QueryOutput(&new_packet);
 			if (new_packet) {
 				queued_packets.push_back(new_packet);
+				drained++;
 			}
 
 			if (res != AMF_REPEAT && res != AMF_OK) {
 				throw amf_error("QueryOutput failed", res);
 			}
 		} while (!!new_packet);
+
+		/* Only sleep when AMF_INPUT_FULL AND draining QueryOutput freed no slots */
+		if (input_full && drained == 0) {
+			os_sleep_ms(1);
+		}
 	}
 
 	/* ----------------------------------- */
@@ -1074,12 +1081,10 @@ static buf_t alloc_buf(amf_fallback *enc)
 	buf_t buf;
 	size_t size;
 
-	if (enc->amf_format == AMF_SURFACE_NV12) {
-		size = enc->linesize * enc->cy * 2;
+	if (enc->amf_format == AMF_SURFACE_NV12 || enc->amf_format == AMF_SURFACE_P010) {
+		size = (enc->linesize * enc->cy * 3) / 2;
 	} else if (enc->amf_format == AMF_SURFACE_RGBA) {
-		size = enc->linesize * enc->cy * 4;
-	} else if (enc->amf_format == AMF_SURFACE_P010) {
-		size = enc->linesize * enc->cy * 2 * 2;
+		size = enc->linesize * enc->cy;
 	} else {
 		throw "Invalid amf_format";
 	}
