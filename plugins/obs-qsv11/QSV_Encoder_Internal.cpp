@@ -479,6 +479,8 @@ bool QSV_Encoder_Internal::UpdateParams(qsv_param_t *pParams)
 
 mfxStatus QSV_Encoder_Internal::ReconfigureEncoder()
 {
+	/* PR #14378: Drain cached frames cleanly before dynamic encoder reset */
+	Drain();
 	return m_pmfxENC->Reset(&m_mfxEncParams);
 }
 

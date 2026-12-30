@@ -89,12 +89,18 @@ static inline void close_thread_wait_timer(void)
 }
 
 #ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
+#endif
 static inline void disable_timer_resolution_throttling(void)
 {
 	PROCESS_POWER_THROTTLING_STATE state;
 	memset(&state, 0, sizeof(state));
 	state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-	state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+	/* Disable BOTH timer-resolution throttling AND EcoQoS Efficiency Mode
+	 * so Windows 11 never downclocks or parks OBS onto E-cores when minimized
+	 * or behind a fullscreen game (OBS Issue #12982). */
+	state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
 	state.StateMask = 0;
 	SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
 }

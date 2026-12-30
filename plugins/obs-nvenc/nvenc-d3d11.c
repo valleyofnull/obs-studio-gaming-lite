@@ -197,14 +197,15 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	{
-		IDXGIDevice *dxgi_dev = NULL;
-		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_dev)) &&
-		    dxgi_dev) {
-			HRESULT prio_hr = dxgi_dev->lpVtbl->SetGPUThreadPriority(dxgi_dev, 1);
+		IDXGIDevice1 *dxgi_dev1 = NULL;
+		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice1, (void **)&dxgi_dev1)) &&
+		    dxgi_dev1) {
+			HRESULT prio_hr = dxgi_dev1->lpVtbl->SetGPUThreadPriority(dxgi_dev1, 1);
 			if (FAILED(prio_hr) && prio_hr != E_ACCESSDENIED) {
 				debug("SetGPUThreadPriority failed: 0x%08lX", (unsigned long)prio_hr);
 			}
-			dxgi_dev->lpVtbl->Release(dxgi_dev);
+			dxgi_dev1->lpVtbl->SetMaximumFrameLatency(dxgi_dev1, 1);
+			dxgi_dev1->lpVtbl->Release(dxgi_dev1);
 		}
 	}
 

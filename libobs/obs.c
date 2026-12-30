@@ -75,15 +75,18 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		    (info->width != video->ovi.base_width || info->height != video->ovi.base_height)) {
 			const bool close_res = (labs((long)video->ovi.base_width - (long)info->width) <= 16 &&
 						labs((long)video->ovi.base_height - (long)info->height) <= 16);
+			const bool half_or_larger = (info->width >= (video->ovi.base_width / 2) &&
+						     info->height >= (video->ovi.base_height / 2));
 			if (video->ovi.scale_type == OBS_SCALE_BILINEAR || close_res) {
 				video->fused_nv12_scale = true;
 				video->conversion_techs[0] = "NV12_Y_Sampled";
-			} else if (video->ovi.scale_type == OBS_SCALE_BICUBIC &&
-				   info->width >= (video->ovi.base_width / 2) &&
-				   info->height >= (video->ovi.base_height / 2)) {
+			} else if (half_or_larger && (video->ovi.scale_type == OBS_SCALE_BICUBIC ||
+						      video->ovi.scale_type == OBS_SCALE_LANCZOS)) {
 				video->fused_nv12_scale = true;
 				video->fused_nv12_bicubic = true;
-				video->conversion_techs[0] = "NV12_Y_Bicubic";
+				video->conversion_techs[0] = (video->ovi.scale_type == OBS_SCALE_LANCZOS)
+								     ? "NV12_Y_Lanczos"
+								     : "NV12_Y_Bicubic";
 			} else {
 				video->conversion_techs[0] = "NV12_Y";
 			}

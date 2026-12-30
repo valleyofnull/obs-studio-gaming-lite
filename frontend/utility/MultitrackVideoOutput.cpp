@@ -508,7 +508,7 @@ static bool apply_lightweight_encoder_overrides(obs_data_t *settings, const char
 
 	if (changed) {
 		blog(LOG_INFO,
-		     "MultitrackVideoOutput [Lightweight Esport]: encoder %zu (%s %" PRIu32 "x%" PRIu32
+		     "MultitrackVideoOutput [Lightweight NVENC]: encoder %zu (%s %" PRIu32 "x%" PRIu32
 		     ") preset=%s multipass=%s lookahead=%s %s=%s",
 		     encoder_index, encoder_type, encoder_config.width, encoder_config.height,
 		     obs_data_has_user_value(settings, preset_key) ? obs_data_get_string(settings, preset_key)

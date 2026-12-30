@@ -280,6 +280,7 @@ static void media_stopped(void *opaque)
 	struct ffmpeg_source *s = opaque;
 	if (s->is_clear_on_media_end && !s->is_track_matte) {
 		obs_source_output_video(s->source, NULL);
+		obs_source_preload_video(s->source, NULL);
 	}
 
 	if ((s->close_when_inactive || !s->is_local_file) && s->media)
