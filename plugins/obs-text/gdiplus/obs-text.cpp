@@ -686,6 +686,9 @@ void TextSource::LoadFileText()
 
 void TextSource::TransformText()
 {
+	if (text_transform == S_TRANSFORM_NONE || text.empty())
+		return;
+
 	const locale loc = locale(obs_get_locale());
 	const ctype<wchar_t> &f = use_facet<ctype<wchar_t>>(loc);
 	if (text_transform == S_TRANSFORM_UPPERCASE) {

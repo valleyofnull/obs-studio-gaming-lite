@@ -70,29 +70,46 @@ void VolumeMeter::syncSuspendedState()
 
 bool VolumeMeter::checkVisualChanged()
 {
-	if (dirtyVisual) {
-		dirtyVisual = false;
-		return true;
-	}
+	uint64_t ts = os_gettime_ns();
+	qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+	lastRedrawTime = ts;
+
+	calculateBallistics(ts, timeSinceLastRedraw);
+	bool idle = detectIdle(ts);
 
 	QMutexLocker locker(&dataMutex);
 	const int chCount = std::clamp(displayNrAudioChannels, 1, MAX_AUDIO_CHANNELS);
-	const bool currentlyIdle = (currentLastUpdateTime == 0);
-	bool changed = (lastPaintedClipping != clipping) || (lastPaintedMuted != muted);
+	const float minLvl = float(minimumLevel);
+	const float minInLvl = float(minimumInputLevel);
+	bool changed = dirtyVisual || (lastIdleState != idle) || (lastPaintedClipping != clipping) ||
+		       (lastPaintedMuted != muted) || (lastPaintedDisabledColors != useDisabledColors);
+	dirtyVisual = false;
+	lastIdleState = idle;
+
+	auto quantize = [](float v, float floorVal) -> int {
+		if (!std::isfinite(v) || v <= floorVal)
+			return int(std::round(floorVal * 2.0f)) - 1;
+		return int(std::round(v * 2.0f));
+	};
 
 	for (int ch = 0; ch < chCount; ch++) {
-		int p = currentlyIdle ? -1000 : int(std::round(displayPeak[ch] * 2.0f));
-		int m = currentlyIdle ? -1000 : int(std::round(displayMagnitude[ch] * 2.0f));
-		int h = currentlyIdle ? -1000 : int(std::round(displayPeakHold[ch] * 2.0f));
-		if (p != lastPaintedPeak[ch] || m != lastPaintedMag[ch] || h != lastPaintedPeakHold[ch]) {
+		int chFixed = (displayNrAudioChannels == 1 && channels > 2) ? 2 : ch;
+		int p = idle ? -1000 : quantize(displayPeak[chFixed], minLvl);
+		int m = idle ? -1000 : quantize(displayMagnitude[chFixed], minLvl);
+		int h = idle ? -1000 : quantize(displayPeakHold[chFixed], minLvl);
+		int ih = idle ? -1000 : quantize(displayInputPeakHold[chFixed], minInLvl);
+		if (p != lastPaintedPeak[ch] || m != lastPaintedMag[ch] || h != lastPaintedPeakHold[ch] ||
+		    ih != lastPaintedInputPeakHold[ch]) {
 			lastPaintedPeak[ch] = p;
 			lastPaintedMag[ch] = m;
 			lastPaintedPeakHold[ch] = h;
+			lastPaintedInputPeakHold[ch] = ih;
 			changed = true;
 		}
 	}
 	lastPaintedClipping = clipping;
 	lastPaintedMuted = muted;
+	lastPaintedDisabledColors = useDisabledColors;
 	return changed;
 }
 
@@ -557,9 +574,11 @@ void VolumeMeter::setUseDisabledColors(bool enable)
 	}
 
 	useDisabledColors = enable;
+	dirtyVisual = true;
 
 	bool forceUpdate = true;
 	updateBackgroundCache(forceUpdate);
+	update();
 }
 
 void VolumeMeter::setMuted(bool mute)
@@ -569,6 +588,9 @@ void VolumeMeter::setMuted(bool mute)
 	}
 
 	muted = mute;
+	dirtyVisual = true;
+	updateBackgroundCache(true);
+	update();
 }
 
 void VolumeMeter::refreshColors()
@@ -858,9 +880,14 @@ inline int VolumeMeter::convertToInt(float number)
 void VolumeMeter::paintEvent(QPaintEvent *)
 {
 	uint64_t ts = os_gettime_ns();
-	qreal timeSinceLastRedraw = (ts - lastRedrawTime) * 0.000000001;
-	calculateBallistics(ts, timeSinceLastRedraw);
-	bool idle = detectIdle(ts);
+	bool idle = lastIdleState;
+	if (!lastRedrawTime || (ts - lastRedrawTime) > 50000000ULL) {
+		qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+		lastRedrawTime = ts;
+		calculateBallistics(ts, timeSinceLastRedraw);
+		idle = detectIdle(ts);
+		lastIdleState = idle;
+	}
 
 	QPainter painter(this);
 
@@ -916,7 +943,10 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 		// Draw audio meter peak bars
 		if (peakPosition >= clipPosition) {
 			if (!clipping) {
-				QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [&]() { clipping = false; });
+				QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [this]() {
+					clipping = false;
+					dirtyVisual = true;
+				});
 				clipping = true;
 			}
 

@@ -73,6 +73,7 @@ struct noise_suppress_data {
 	bool use_rnnoise;
 	bool has_mono_src;
 	volatile bool reinit_done;
+	uint32_t silent_blocks;
 #ifdef LIBSPEEXDSP_ENABLED
 	/* Speex preprocessor state */
 	SpeexPreprocessState *spx_states[MAX_PREPROC_CHANNELS];
@@ -207,8 +208,12 @@ static void noise_suppress_update(void *data, obs_data_t *s)
 
 	/* Ignore if already allocated */
 #if defined(LIBSPEEXDSP_ENABLED)
-	if (!ng->use_rnnoise && ng->spx_states[0])
+	if (!ng->use_rnnoise && ng->spx_states[0]) {
+		for (size_t i = 0; i < ng->channels; i++)
+			speex_preprocess_ctl(ng->spx_states[i], SPEEX_PREPROCESS_SET_NOISE_SUPPRESS,
+					     &ng->suppress_level);
 		return;
+	}
 #endif
 #ifdef LIBRNNOISE_ENABLED
 	if (ng->use_rnnoise && ng->rnn_states[0])
@@ -231,8 +236,12 @@ static void noise_suppress_update(void *data, obs_data_t *s)
 		ng->rnn_segment_buffers[c] = ng->rnn_segment_buffers[c - 1] + RNNOISE_FRAME_SIZE;
 #endif
 	}
-	for (size_t i = 0; i < channels; i++)
+	for (size_t i = 0; i < channels; i++) {
 		alloc_channel(ng, sample_rate, i, frames);
+#ifdef LIBSPEEXDSP_ENABLED
+		speex_preprocess_ctl(ng->spx_states[i], SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, &ng->suppress_level);
+#endif
+	}
 
 #ifdef LIBRNNOISE_ENABLED
 	if (sample_rate == RNNOISE_SAMPLE_RATE) {
@@ -263,15 +272,13 @@ static void *noise_suppress_create(obs_data_t *settings, obs_source_t *filter)
 	return ng;
 }
 
-static inline void process_speexdsp(struct noise_suppress_data *ng)
+static inline void process_speexdsp(struct noise_suppress_data *ng, bool dual_mono)
 {
 #ifdef LIBSPEEXDSP_ENABLED
-	/* Set args */
-	for (size_t i = 0; i < ng->channels; i++)
-		speex_preprocess_ctl(ng->spx_states[i], SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, &ng->suppress_level);
+	const size_t active_channels = dual_mono ? 1 : ng->channels;
 
 	/* Convert to 16bit */
-	for (size_t i = 0; i < ng->channels; i++)
+	for (size_t i = 0; i < active_channels; i++)
 		for (size_t j = 0; j < ng->frames; j++) {
 			float s = ng->copy_buffers[i][j];
 			if (s > 1.0f)
@@ -282,21 +289,27 @@ static inline void process_speexdsp(struct noise_suppress_data *ng)
 		}
 
 	/* Execute */
-	for (size_t i = 0; i < ng->channels; i++)
+	for (size_t i = 0; i < active_channels; i++)
 		speex_preprocess_run(ng->spx_states[i], ng->spx_segment_buffers[i]);
 
 	/* Convert back to 32bit */
-	for (size_t i = 0; i < ng->channels; i++)
+	for (size_t i = 0; i < active_channels; i++)
 		for (size_t j = 0; j < ng->frames; j++)
 			ng->copy_buffers[i][j] = (float)ng->spx_segment_buffers[i][j] / c_16_to_32;
+
+	if (dual_mono)
+		memcpy(ng->copy_buffers[1], ng->copy_buffers[0], ng->frames * sizeof(float));
 #else
 	UNUSED_PARAMETER(ng);
+	UNUSED_PARAMETER(dual_mono);
 #endif
 }
 
-static inline void process_rnnoise(struct noise_suppress_data *ng)
+static inline void process_rnnoise(struct noise_suppress_data *ng, bool dual_mono)
 {
 #ifdef LIBRNNOISE_ENABLED
+	const size_t active_channels = dual_mono ? 1 : ng->channels;
+
 	/* Adjust signal level to what RNNoise expects, resample if necessary */
 	if (ng->rnn_resampler) {
 		float *output[MAX_PREPROC_CHANNELS];
@@ -305,7 +318,7 @@ static inline void process_rnnoise(struct noise_suppress_data *ng)
 		audio_resampler_resample(ng->rnn_resampler, (uint8_t **)output, &out_frames, &ts_offset,
 					 (const uint8_t **)ng->copy_buffers, (uint32_t)ng->frames);
 
-		for (size_t i = 0; i < ng->channels; i++) {
+		for (size_t i = 0; i < active_channels; i++) {
 			for (ssize_t j = 0, k = (ssize_t)out_frames - RNNOISE_FRAME_SIZE; j < RNNOISE_FRAME_SIZE;
 			     ++j, ++k) {
 				if (k >= 0) {
@@ -316,7 +329,7 @@ static inline void process_rnnoise(struct noise_suppress_data *ng)
 			}
 		}
 	} else {
-		for (size_t i = 0; i < ng->channels; i++) {
+		for (size_t i = 0; i < active_channels; i++) {
 			for (size_t j = 0; j < RNNOISE_FRAME_SIZE; ++j) {
 				ng->rnn_segment_buffers[i][j] = ng->copy_buffers[i][j] * 32768.0f;
 			}
@@ -324,12 +337,16 @@ static inline void process_rnnoise(struct noise_suppress_data *ng)
 	}
 
 	/* Execute */
-	for (size_t i = 0; i < ng->channels; i++) {
+	for (size_t i = 0; i < active_channels; i++) {
 		rnnoise_process_frame(ng->rnn_states[i], ng->rnn_segment_buffers[i], ng->rnn_segment_buffers[i]);
 	}
 
 	/* Revert signal level adjustment, resample back if necessary */
 	if (ng->rnn_resampler) {
+		if (dual_mono)
+			memcpy(ng->rnn_segment_buffers[1], ng->rnn_segment_buffers[0],
+			       RNNOISE_FRAME_SIZE * sizeof(float));
+
 		float *output[MAX_PREPROC_CHANNELS];
 		uint32_t out_frames;
 		uint64_t ts_offset;
@@ -346,32 +363,74 @@ static inline void process_rnnoise(struct noise_suppress_data *ng)
 			}
 		}
 	} else {
-		for (size_t i = 0; i < ng->channels; i++) {
+		for (size_t i = 0; i < active_channels; i++) {
 			for (size_t j = 0; j < RNNOISE_FRAME_SIZE; ++j) {
 				ng->copy_buffers[i][j] = ng->rnn_segment_buffers[i][j] / 32768.0f;
 			}
 		}
+		if (dual_mono)
+			memcpy(ng->copy_buffers[1], ng->copy_buffers[0], ng->frames * sizeof(float));
 	}
 #else
 	UNUSED_PARAMETER(ng);
+	UNUSED_PARAMETER(dual_mono);
 #endif
 }
 
-static inline void process(struct noise_suppress_data *ng)
+static inline void process(struct noise_suppress_data *ng, bool parent_muted)
 {
+	const size_t block_bytes = ng->frames * sizeof(float);
+
 	/* Pop from input deque */
 	for (size_t i = 0; i < ng->channels; i++)
-		deque_pop_front(&ng->input_buffers[i], ng->copy_buffers[i], ng->frames * sizeof(float));
+		deque_pop_front(&ng->input_buffers[i], ng->copy_buffers[i], block_bytes);
+
+	/* If parent source is muted, pass raw audio through for gray VU meter display
+	 * without burning CPU on RNNoise/Speex DSP. */
+	if (parent_muted) {
+		ng->silent_blocks = 0;
+		for (size_t i = 0; i < ng->channels; i++)
+			deque_push_back(&ng->output_buffers[i], ng->copy_buffers[i], block_bytes);
+		return;
+	}
+
+	/* Detect sustained digital silence (< -120 dB) so hardware-muted or gated mics
+	 * bypass RNNoise/Speex once overlap-add/GRU state settles (300 ms = 30 blocks). */
+	bool silent = true;
+	for (size_t i = 0; i < ng->channels && silent; i++) {
+		const float *buf = ng->copy_buffers[i];
+		for (size_t j = 0; j < ng->frames; j++) {
+			if (buf[j] > 1e-6f || buf[j] < -1e-6f) {
+				silent = false;
+				break;
+			}
+		}
+	}
+
+	if (silent) {
+		if (ng->silent_blocks >= 30) {
+			for (size_t i = 0; i < ng->channels; i++)
+				deque_push_back_zero(&ng->output_buffers[i], block_bytes);
+			return;
+		}
+		ng->silent_blocks++;
+	} else {
+		ng->silent_blocks = 0;
+	}
+
+	/* Dual-mono fast-path: if stereo channels are bit-identical (mono mic upmixed to stereo),
+	 * run RNNoise/Speex once on channel 0 and copy to channel 1 (exact 50% CPU reduction). */
+	bool dual_mono = (ng->channels == 2) && (memcmp(ng->copy_buffers[0], ng->copy_buffers[1], block_bytes) == 0);
 
 	if (ng->use_rnnoise) {
-		process_rnnoise(ng);
+		process_rnnoise(ng, dual_mono);
 	} else {
-		process_speexdsp(ng);
+		process_speexdsp(ng, dual_mono);
 	}
 
 	/* Push to output deque */
 	for (size_t i = 0; i < ng->channels; i++)
-		deque_push_back(&ng->output_buffers[i], ng->copy_buffers[i], ng->frames * sizeof(float));
+		deque_push_back(&ng->output_buffers[i], ng->copy_buffers[i], block_bytes);
 }
 
 struct ng_audio_info {
@@ -392,6 +451,7 @@ static void reset_data(struct noise_suppress_data *ng)
 	}
 
 	clear_deque(&ng->info_buffer);
+	ng->silent_blocks = 0;
 }
 
 static struct obs_audio_data *noise_suppress_filter_audio(void *data, struct obs_audio_data *audio)
@@ -401,6 +461,7 @@ static struct obs_audio_data *noise_suppress_filter_audio(void *data, struct obs
 	size_t segment_size = ng->frames * sizeof(float);
 	size_t out_size;
 	obs_source_t *parent = obs_filter_get_parent(ng->context);
+	bool parent_muted = parent && obs_source_muted(parent);
 	enum speaker_layout layout = obs_source_get_speaker_layout(parent);
 	ng->has_mono_src = layout == SPEAKERS_MONO && ng->channels == 2;
 #ifdef LIBSPEEXDSP_ENABLED
@@ -439,7 +500,7 @@ static struct obs_audio_data *noise_suppress_filter_audio(void *data, struct obs
 	/* -----------------------------------------------
 	 * pop/process each 10ms segments, push back to output deque */
 	while (ng->input_buffers[0].size >= segment_size)
-		process(ng);
+		process(ng, parent_muted);
 
 	/* -----------------------------------------------
 	 * peek front of info deque, check to see if we have enough to
@@ -455,10 +516,10 @@ static struct obs_audio_data *noise_suppress_filter_audio(void *data, struct obs
 	 * if there's enough audio data buffered in the output deque,
 	 * pop and return a packet */
 	deque_pop_front(&ng->info_buffer, NULL, sizeof(info));
-	da_resize(ng->output_data, out_size * ng->channels);
+	da_resize(ng->output_data, (size_t)info.frames * ng->channels);
 
 	for (size_t i = 0; i < ng->channels; i++) {
-		ng->output_audio.data[i] = (uint8_t *)&ng->output_data.array[i * out_size];
+		ng->output_audio.data[i] = (uint8_t *)&ng->output_data.array[i * info.frames];
 
 		deque_pop_front(&ng->output_buffers[i], ng->output_audio.data[i], out_size);
 	}

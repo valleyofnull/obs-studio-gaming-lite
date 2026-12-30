@@ -202,6 +202,7 @@ struct DShowInput {
 	bool active = false;
 	bool autorotation = true;
 	bool hw_decode = false;
+	bool first_frame_sent = false;
 
 	Decoder audio_decoder;
 	Decoder video_decoder;
@@ -286,7 +287,8 @@ struct DShowInput {
 		WaitForSingleObject(thread, INFINITE);
 	}
 
-	void OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size_t size, long long ts);
+	void OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size_t size, long long ts,
+				bool skip_output = false);
 	void OnEncodedAudioData(enum AVCodecID id, unsigned char *data, size_t size, long long ts);
 
 	void OnReactivate();
@@ -492,11 +494,14 @@ static inline enum speaker_layout convert_speaker_layout(uint8_t channels)
 //#define LOG_ENCODED_VIDEO_TS 1
 //#define LOG_ENCODED_AUDIO_TS 1
 
-void DShowInput::OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size_t size, long long ts)
+void DShowInput::OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size_t size, long long ts,
+				    bool skip_output)
 {
-	/* If format or hw decode changes, recreate the decoder */
+	/* If format or hw decode preference changes, recreate the decoder
+	 * (compare use_hw_requested, not hw, so MJPEG+hw_decode doesn't thrash
+	 * and respawn 4 decoder threads on every single frame). */
 	if (ffmpeg_decode_valid(video_decoder) &&
-	    ((video_decoder->codec->id != id) || (video_decoder->hw != hw_decode))) {
+	    ((video_decoder->codec->id != id) || (video_decoder->use_hw_requested != hw_decode))) {
 		ffmpeg_decode_free(video_decoder);
 	}
 
@@ -508,7 +513,8 @@ void DShowInput::OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size
 	}
 
 	bool got_output;
-	bool success = ffmpeg_decode_video(video_decoder, data, size, &ts, cs, frame.range, &frame, &got_output);
+	bool success = ffmpeg_decode_video(video_decoder, data, size, &ts, cs, frame.range,
+					   skip_output ? nullptr : &frame, &got_output);
 	if (!success) {
 		blog(LOG_WARNING, "%s: Error decoding video", obs_source_get_name(source));
 		return;
@@ -523,6 +529,7 @@ void DShowInput::OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size
 		blog(LOG_DEBUG, "video ts: %llu", frame.timestamp);
 #endif
 		obs_source_output_video2(source, &frame);
+		first_frame_sent = true;
 	}
 }
 
@@ -539,22 +546,31 @@ void DShowInput::OnVideoData(const VideoConfig &config, unsigned char *data, siz
 		obs_source_set_async_rotation(source, rotation);
 	}
 
+	/* Skip decoding/uploading frames when the source is hidden in inactive scenes
+	 * (after the first frame has established dimensions for scene layout). */
+	const bool skip = first_frame_sent && !obs_source_showing(source);
+
 	if (videoConfig.format == VideoFormat::H264) {
-		OnEncodedVideoData(AV_CODEC_ID_H264, data, size, startTime);
+		OnEncodedVideoData(AV_CODEC_ID_H264, data, size, startTime, skip);
 		return;
 	}
 
 #ifdef ENABLE_HEVC
 	if (videoConfig.format == VideoFormat::HEVC) {
-		OnEncodedVideoData(AV_CODEC_ID_HEVC, data, size, startTime);
+		OnEncodedVideoData(AV_CODEC_ID_HEVC, data, size, startTime, skip);
 		return;
 	}
 #endif
 
 	if (videoConfig.format == VideoFormat::MJPEG) {
-		OnEncodedVideoData(AV_CODEC_ID_MJPEG, data, size, startTime);
+		if (skip)
+			return;
+		OnEncodedVideoData(AV_CODEC_ID_MJPEG, data, size, startTime, false);
 		return;
 	}
+
+	if (skip)
+		return;
 
 	const int cx = config.cx;
 	const int cy_abs = config.cy_abs;
@@ -621,6 +637,7 @@ void DShowInput::OnVideoData(const VideoConfig &config, unsigned char *data, siz
 	}
 
 	obs_source_output_video2(source, &frame);
+	first_frame_sent = true;
 
 	UNUSED_PARAMETER(endTime); /* it's the enndd tiimmes! */
 }
@@ -961,7 +978,13 @@ bool DShowInput::UpdateVideoConfig(obs_data_t *settings)
 
 	videoConfig.callback = std::bind(&DShowInput::OnVideoData, this, placeholders::_1, placeholders::_2,
 					 placeholders::_3, placeholders::_4, placeholders::_5, placeholders::_6);
-	videoConfig.reactivateCallback = std::bind(&DShowInput::OnReactivate, this);
+	/* Only Elgato 4K60 S+ uses per-frame HDR vendor KSPROPERTY polling;
+	 * skipping it for all other cameras/capture cards saves 60 kernel IOCTLs/s. */
+	if (wstrstri(videoConfig.name.c_str(), L"4K60 S+") != nullptr) {
+		videoConfig.reactivateCallback = std::bind(&DShowInput::OnReactivate, this);
+	} else {
+		videoConfig.reactivateCallback = nullptr;
+	}
 
 	videoConfig.format = videoConfig.internalFormat;
 
@@ -1137,6 +1160,7 @@ inline enum video_range_type DShowInput::GetColorRange(obs_data_t *settings) con
 
 inline bool DShowInput::Activate(obs_data_t *settings)
 {
+	first_frame_sent = false;
 	if (!device.ResetGraph()) {
 		obs_source_set_audio_active(source, false);
 		return false;
@@ -1199,6 +1223,7 @@ inline bool DShowInput::Activate(obs_data_t *settings)
 
 inline void DShowInput::Deactivate()
 {
+	first_frame_sent = false;
 	device.ResetGraph();
 	ffmpeg_decode_free(video_decoder);
 	ffmpeg_decode_free(audio_decoder);

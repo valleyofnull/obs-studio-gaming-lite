@@ -20,8 +20,13 @@ private:
 	bool prevPaused = false;
 	bool countDownTimer = false;
 	bool isSlideshow = false;
+	int lastSliderVal = -1;
+	int lastTimeSec = -1;
+	int lastDurationSec = -1;
+	bool lastCountdownState = false;
 
 	QString FormatSeconds(int totalSeconds);
+	void UpdateLabelsFromTime(float time, float duration);
 	void StartMediaTimer();
 	void StopMediaTimer();
 	void RefreshControls();
@@ -76,4 +81,8 @@ public:
 	OBSSource GetSource();
 	void SetSource(OBSSource newSource);
 	bool MediaPaused();
+
+protected:
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 };

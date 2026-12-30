@@ -76,6 +76,7 @@ static void ffmpeg_mux_destroy(void *data)
 	deque_free(&stream->packets);
 
 	os_process_pipe_destroy(stream->pipe);
+	da_free(stream->write_buf);
 	dstr_free(&stream->path);
 	dstr_free(&stream->printable_path);
 	dstr_free(&stream->stream_key);
@@ -625,16 +626,22 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 		}
 	}
 
-	ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
-	if (ret != sizeof(info)) {
-		warn("os_process_pipe_write for info structure failed");
-		signal_failure(stream);
-		return false;
+	/* Coalesce header + payload into a single os_process_pipe_write() syscall */
+	const size_t total_len = sizeof(info) + packet->size;
+	if (total_len <= 4096) {
+		uint8_t stack_buf[4096];
+		memcpy(stack_buf, &info, sizeof(info));
+		if (packet->size > 0)
+			memcpy(stack_buf + sizeof(info), packet->data, packet->size);
+		ret = os_process_pipe_write(stream->pipe, stack_buf, total_len);
+	} else {
+		da_reserve(stream->write_buf, total_len);
+		memcpy(stream->write_buf.array, &info, sizeof(info));
+		memcpy(stream->write_buf.array + sizeof(info), packet->data, packet->size);
+		ret = os_process_pipe_write(stream->pipe, stream->write_buf.array, total_len);
 	}
-
-	ret = os_process_pipe_write(stream->pipe, packet->data, packet->size);
-	if (ret != packet->size) {
-		warn("os_process_pipe_write for packet data failed");
+	if (ret != total_len) {
+		warn("os_process_pipe_write for packet failed");
 		signal_failure(stream);
 		return false;
 	}

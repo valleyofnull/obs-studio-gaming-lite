@@ -2639,6 +2639,7 @@ static void mp4_flush_fragment(struct mp4_mux *mux)
 	struct serializer as;
 	struct array_output_data aod;
 	array_output_serializer_init(&as, &aod);
+	da_reserve(aod.bytes, 65536);
 	mux->serializer = &as;
 
 	// Write initial incomplete moov (because fragmentation)
@@ -2993,6 +2994,17 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 	struct serializer fs;
 	struct array_output_data ao;
 	array_output_serializer_init(&fs, &ao);
+
+	size_t moov_reserve = 65536;
+	for (size_t i = 0; i < mux->tracks.num; i++) {
+		struct mp4_track *t = &mux->tracks.array[i];
+		moov_reserve += t->sample_sizes.num * 4 + t->chunks.num * 16 + t->deltas.num * 8 +
+				t->offsets.num * 8 + t->sync_samples.num * 4;
+	}
+	if (mux->chapter_track) {
+		moov_reserve += mux->chapter_track->sample_sizes.num * 4 + mux->chapter_track->chunks.num * 16;
+	}
+	da_reserve(ao.bytes, moov_reserve);
 
 	mux->serializer = &fs;
 

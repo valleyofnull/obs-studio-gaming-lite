@@ -2073,23 +2073,21 @@ static bool initialize_interleaved_packets(struct obs_output *output)
 
 static inline void insert_interleaved_packet(struct obs_output *output, struct encoder_packet *out)
 {
-	size_t idx;
-	for (idx = 0; idx < output->interleaved_packets.num; idx++) {
-		struct encoder_packet *cur_packet;
-		cur_packet = output->interleaved_packets.array + idx;
+	/* Scan backward from tail: >99% of incoming packets are monotonic and land at the back in O(1). */
+	size_t idx = output->interleaved_packets.num;
+	while (idx > 0) {
+		struct encoder_packet *cur_packet = output->interleaved_packets.array + (idx - 1);
 
-		// sort video packets with same DTS by track index,
-		// to prevent the pruning logic from removing additional
-		// video tracks
-		if (out->dts_usec == cur_packet->dts_usec && out->type == OBS_ENCODER_VIDEO &&
-		    cur_packet->type == OBS_ENCODER_VIDEO && out->track_idx > cur_packet->track_idx)
+		if (out->dts_usec < cur_packet->dts_usec) {
+			idx--;
 			continue;
-
-		if (out->dts_usec == cur_packet->dts_usec && out->type == OBS_ENCODER_VIDEO) {
-			break;
-		} else if (out->dts_usec < cur_packet->dts_usec) {
-			break;
 		}
+		if (out->dts_usec == cur_packet->dts_usec && out->type == OBS_ENCODER_VIDEO &&
+		    (cur_packet->type != OBS_ENCODER_VIDEO || out->track_idx <= cur_packet->track_idx)) {
+			idx--;
+			continue;
+		}
+		break;
 	}
 
 	da_insert(output->interleaved_packets, idx, out);
@@ -2205,6 +2203,7 @@ static void apply_ept_offsets(struct obs_output *output)
 static inline size_t count_streamable_frames(struct obs_output *output)
 {
 	size_t eligible = 0;
+	const size_t limit = output->interleaver_max_batch_size + 2;
 
 	for (size_t idx = 0; idx < output->interleaved_packets.num; idx++) {
 		struct encoder_packet *pkt = &output->interleaved_packets.array[idx];
@@ -2215,6 +2214,8 @@ static inline size_t count_streamable_frames(struct obs_output *output)
 			break;
 
 		eligible++;
+		if (eligible >= limit)
+			break;
 	}
 
 	return eligible;

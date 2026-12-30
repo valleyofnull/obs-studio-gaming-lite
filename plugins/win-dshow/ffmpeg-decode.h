@@ -43,7 +43,16 @@ struct ffmpeg_decode {
 
 	AVFrame *hw_frame;
 	AVFrame *frame;
+	AVPacket *packet;
 	bool hw;
+	bool use_hw_requested;
+
+#ifdef _WIN32
+	void *d3d11_stage;
+	uint32_t d3d11_stage_w;
+	uint32_t d3d11_stage_h;
+	int d3d11_stage_fmt;
+#endif
 
 	uint8_t *packet_buffer;
 	size_t packet_size;

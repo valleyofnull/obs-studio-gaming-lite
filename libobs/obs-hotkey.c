@@ -1012,6 +1012,8 @@ static inline void press_released_binding(obs_hotkey_binding_t *binding)
 	if (!binding->pressed) {
 		binding->pressed = true;
 		obs->hotkeys.pressed_bindings_count++;
+		if (obs->hotkeys.thread_disable_press && obs->hotkeys.wake_event)
+			os_event_signal(obs->hotkeys.wake_event);
 	}
 
 	obs_hotkey_t *hotkey = binding->hotkey;

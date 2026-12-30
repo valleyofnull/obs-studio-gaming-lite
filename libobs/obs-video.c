@@ -559,7 +559,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	 * some chance the very first frame has to be duplicated for whatever
 	 * reason.  otherwise, it goes to the 'duplicate' case above, which
 	 * will ensure better performance. */
-	if (raw_active || vframe_info->count > 1) {
+	if (vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
 #ifndef _WIN32
 		/* Y and UV textures are views of the same texture on D3D, and
@@ -667,7 +667,7 @@ static inline bool render_video(struct obs_core_video_mix *video, bool raw_activ
 		if (gpu_active) {
 			convert_textures = video->convert_textures_encode;
 #ifdef _WIN32
-			copy_surfaces = video->copy_surfaces_encode;
+			copy_surfaces = &video->copy_surfaces_encode[cur_texture];
 			channel_count = 1;
 #endif
 		}
@@ -676,13 +676,13 @@ static inline bool render_video(struct obs_core_video_mix *video, bool raw_activ
 			render_convert_texture(video, convert_textures, output_texture);
 		}
 
-		if (gpu_active) {
-			gpu_flushed = output_gpu_encoders(video, raw_active);
-		}
-
 		if (raw_active) {
 			stage_output_texture(video, cur_texture, convert_textures, output_texture, copy_surfaces,
 					     channel_count);
+		}
+
+		if (gpu_active) {
+			gpu_flushed = output_gpu_encoders(video, raw_active);
 		}
 	}
 
@@ -1002,7 +1002,9 @@ static inline void output_frame(struct obs_core_video_mix *video)
 {
 	const bool raw_active = video->raw_was_active;
 	const bool gpu_active = video->gpu_was_active;
-	const bool has_displays = os_atomic_load_long(&obs->data.enabled_displays) > 0;
+	const bool has_displays =
+		(raw_active || gpu_active) ? (os_atomic_load_long(&obs->data.enabled_displays) > 0)
+					   : obs_any_display_will_render(os_gettime_ns());
 
 	if (!raw_active && !gpu_active && !has_displays) {
 		pthread_mutex_lock(&obs->data.draw_callbacks_mutex);
@@ -1037,7 +1039,7 @@ static inline void output_frame(struct obs_core_video_mix *video)
 	}
 
 #ifdef _WIN32
-	const bool need_flush = raw_active || (gpu_active && !gpu_flushed) || (!gpu_active && !has_displays);
+	const bool need_flush = !gpu_flushed && (raw_active || gpu_active || !has_displays);
 	if (need_flush) {
 		profile_start(output_frame_gs_flush_name);
 		gs_flush();

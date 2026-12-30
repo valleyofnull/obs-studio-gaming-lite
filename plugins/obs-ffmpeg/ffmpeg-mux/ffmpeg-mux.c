@@ -664,6 +664,9 @@ static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 static void *ffmpeg_mux_io_thread(void *data)
 {
 	struct ffmpeg_mux *ffm = data;
+#ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 
 	// Chunk collects the writes into a larger batch
 	size_t chunk_used = 0;
@@ -754,7 +757,7 @@ static void *ffmpeg_mux_io_thread(void *data)
 			// Try to avoid lots of small writes unless this was the final
 			// data left in the buffer. The buffer might be entirely empty
 			// if we were woken up to exit.
-			if (!force_flush_chunk && (!chunk_used || (chunk_used < 65536 && !shutting_down))) {
+			if (!force_flush_chunk && (!chunk_used || (chunk_used < 262144 && !shutting_down))) {
 				os_event_reset(ffm->io.new_data_available_event);
 				pthread_mutex_unlock(&ffm->io.data_mutex);
 				break;
@@ -879,6 +882,8 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 					strerror(errno));
 				return FFM_ERROR;
 			}
+			/* Disable redundant 4 KB CRT double-buffering beneath our 1 MiB chunk writer */
+			setvbuf(ffm->io.output_file, NULL, _IONBF, 0);
 
 			// Start at 1MB, this can grow up to 256 MB depending
 			// how fast data is going in and out (limited in

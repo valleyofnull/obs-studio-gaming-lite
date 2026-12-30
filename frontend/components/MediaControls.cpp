@@ -48,6 +48,7 @@ MediaControls::MediaControls(QWidget *parent) : QWidget(parent), ui(new Ui::Medi
 	ui->setupUi(this);
 	setFocusPolicy(Qt::StrongFocus);
 
+	mediaTimer.setTimerType(Qt::CoarseTimer);
 	connect(&mediaTimer, &QTimer::timeout, this, &MediaControls::SetSliderPosition);
 	connect(&seekTimer, &QTimer::timeout, this, &MediaControls::SeekTimerCallback);
 	connect(ui->slider, &AbsoluteSlider::sliderPressed, this, &MediaControls::AbsoluteSliderClicked);
@@ -180,12 +181,12 @@ void MediaControls::SeekTimerCallback()
 
 void MediaControls::StartMediaTimer()
 {
-	if (isSlideshow) {
+	if (isSlideshow || !isVisible()) {
 		return;
 	}
 
 	if (!mediaTimer.isActive()) {
-		mediaTimer.start(16);
+		mediaTimer.start(200);
 	}
 }
 
@@ -194,6 +195,22 @@ void MediaControls::StopMediaTimer()
 	if (mediaTimer.isActive()) {
 		mediaTimer.stop();
 	}
+}
+
+void MediaControls::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	OBSSource source = OBSGetStrongRef(weakSource);
+	if (source && !isSlideshow && obs_source_media_get_state(source) == OBS_MEDIA_STATE_PLAYING) {
+		SetSliderPosition();
+		StartMediaTimer();
+	}
+}
+
+void MediaControls::hideEvent(QHideEvent *event)
+{
+	StopMediaTimer();
+	QWidget::hideEvent(event);
 }
 
 void MediaControls::SetPlayingState()
@@ -228,6 +245,9 @@ void MediaControls::SetRestartState()
 	ui->playPauseButton->setToolTip(QTStr("ContextBar.MediaControls.RestartMedia"));
 
 	ui->slider->setValue(0);
+	lastSliderVal = 0;
+	lastTimeSec = -1;
+	lastDurationSec = -1;
 
 	if (!isSlideshow) {
 		ui->timerLabel->setText("--:--:--");
@@ -327,6 +347,11 @@ void MediaControls::SetSource(OBSSource source)
 
 void MediaControls::SetSliderPosition()
 {
+	const QWidget *topWin = window();
+	if (!isVisible() || (topWin && topWin->isMinimized())) {
+		return;
+	}
+
 	OBSSource source = OBSGetStrongRef(weakSource);
 	if (!source) {
 		return;
@@ -335,16 +360,13 @@ void MediaControls::SetSliderPosition()
 	float time = (float)obs_source_media_get_time(source);
 	float duration = (float)obs_source_media_get_duration(source);
 
-	float sliderPosition;
+	int sliderPos = duration > 0.0f ? (int)((time / duration) * (float)ui->slider->maximum()) : 0;
 
-	if (duration) {
-		sliderPosition = (time / duration) * (float)ui->slider->maximum();
-	} else {
-		sliderPosition = 0.0f;
+	if (sliderPos != lastSliderVal) {
+		lastSliderVal = sliderPos;
+		ui->slider->setValue(sliderPos);
 	}
-
-	ui->slider->setValue((int)sliderPosition);
-	UpdateLabels((int)sliderPosition);
+	UpdateLabelsFromTime(time, duration);
 }
 
 QString MediaControls::FormatSeconds(int totalSeconds)
@@ -517,6 +539,27 @@ void MediaControls::UpdateSlideCounter()
 	}
 }
 
+void MediaControls::UpdateLabelsFromTime(float time, float duration)
+{
+	int timeSec = (int)(time / 1000.0f);
+	int durSec = countDownTimer ? (int)((duration - time) / 1000.0f) : (int)(duration / 1000.0f);
+
+	if (timeSec != lastTimeSec) {
+		lastTimeSec = timeSec;
+		ui->timerLabel->setText(FormatSeconds(timeSec));
+	}
+
+	if (durSec != lastDurationSec || countDownTimer != lastCountdownState) {
+		lastDurationSec = durSec;
+		lastCountdownState = countDownTimer;
+		if (!countDownTimer) {
+			ui->durationLabel->setText(FormatSeconds(durSec));
+		} else {
+			ui->durationLabel->setText(QString("-") + FormatSeconds(durSec));
+		}
+	}
+}
+
 void MediaControls::UpdateLabels(int val)
 {
 	OBSSource source = OBSGetStrongRef(weakSource);
@@ -526,14 +569,6 @@ void MediaControls::UpdateLabels(int val)
 
 	float duration = (float)obs_source_media_get_duration(source);
 	float percent = (float)val / (float)ui->slider->maximum();
-
 	float time = percent * duration;
-
-	ui->timerLabel->setText(FormatSeconds((int)(time / 1000.0f)));
-
-	if (!countDownTimer) {
-		ui->durationLabel->setText(FormatSeconds((int)(duration / 1000.0f)));
-	} else {
-		ui->durationLabel->setText(QString("-") + FormatSeconds((int)((duration - time) / 1000.0f)));
-	}
+	UpdateLabelsFromTime(time, duration);
 }

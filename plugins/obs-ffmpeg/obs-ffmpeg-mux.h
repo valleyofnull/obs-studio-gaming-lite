@@ -64,6 +64,9 @@ struct ffmpeg_muxer {
 	bool is_network;
 	bool split_file;
 	bool allow_overwrite;
+
+	/* Persistent scratch buffer for coalesced single-WriteFile packet writes */
+	DARRAY(uint8_t) write_buf;
 };
 
 bool stopping(struct ffmpeg_muxer *stream);

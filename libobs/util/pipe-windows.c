@@ -29,14 +29,14 @@ struct os_process_pipe {
 	HANDLE process;
 };
 
-static bool create_pipe(HANDLE *input, HANDLE *output)
+static bool create_pipe(HANDLE *input, HANDLE *output, DWORD buf_size)
 {
 	SECURITY_ATTRIBUTES sa = {0};
 
 	sa.nLength = sizeof(sa);
 	sa.bInheritHandle = true;
 
-	if (!CreatePipe(input, output, &sa, 0)) {
+	if (!CreatePipe(input, output, &sa, buf_size)) {
 		return false;
 	}
 
@@ -97,11 +97,15 @@ os_process_pipe_t *os_process_pipe_create(const char *cmd_line, const char *type
 	if (*type != 'r' && *type != 'w') {
 		return NULL;
 	}
-	if (!create_pipe(&input, &output)) {
+	/* Use a 512 KB kernel buffer on the data pipe to prevent 4 KB context-switch
+	 * stalls during MKV/FFmpeg recording and Replay Buffer dumps. */
+	if (!create_pipe(&input, &output, 524288)) {
 		return NULL;
 	}
 
-	if (!create_pipe(&err_input, &err_output)) {
+	if (!create_pipe(&err_input, &err_output, 4096)) {
+		CloseHandle(input);
+		CloseHandle(output);
 		return NULL;
 	}
 

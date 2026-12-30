@@ -130,8 +130,10 @@ struct rtmp_stream {
 	bool socket_thread_active;
 	pthread_t socket_thread;
 	uint8_t *write_buf;
+	size_t write_buf_head;
 	size_t write_buf_len;
 	size_t write_buf_size;
+	uint64_t last_recv_check_ns;
 	pthread_mutex_t write_buf_mutex;
 	os_event_t *buffer_space_available_event;
 	os_event_t *buffer_has_data_event;

@@ -350,31 +350,43 @@ static int socket_queue_data(RTMPSockBuf *sb, const char *data, int len, void *a
 	UNUSED_PARAMETER(sb);
 
 	struct rtmp_stream *stream = arg;
+	size_t remaining = (size_t)len;
+	const uint8_t *src = (const uint8_t *)data;
 
-retry_send:
+	while (remaining > 0) {
+		if (!RTMP_IsConnected(&stream->rtmp))
+			return 0;
 
-	if (!RTMP_IsConnected(&stream->rtmp))
-		return 0;
+		pthread_mutex_lock(&stream->write_buf_mutex);
 
-	pthread_mutex_lock(&stream->write_buf_mutex);
+		size_t avail = stream->write_buf_size - stream->write_buf_len;
+		if (avail == 0) {
+			pthread_mutex_unlock(&stream->write_buf_mutex);
 
-	if (stream->write_buf_len + len > stream->write_buf_size) {
+			if (os_event_wait(stream->buffer_space_available_event)) {
+				return 0;
+			}
+			continue;
+		}
+
+		size_t to_copy = remaining < avail ? remaining : avail;
+		size_t tail = (stream->write_buf_head + stream->write_buf_len) % stream->write_buf_size;
+		size_t first = stream->write_buf_size - tail;
+		if (first > to_copy)
+			first = to_copy;
+
+		memcpy(stream->write_buf + tail, src, first);
+		if (to_copy > first)
+			memcpy(stream->write_buf, src + first, to_copy - first);
+
+		stream->write_buf_len += to_copy;
+		src += to_copy;
+		remaining -= to_copy;
 
 		pthread_mutex_unlock(&stream->write_buf_mutex);
 
-		if (os_event_wait(stream->buffer_space_available_event)) {
-			return 0;
-		}
-
-		goto retry_send;
+		os_event_signal(stream->buffer_has_data_event);
 	}
-
-	memcpy(stream->write_buf + stream->write_buf_len, data, len);
-	stream->write_buf_len += len;
-
-	pthread_mutex_unlock(&stream->write_buf_mutex);
-
-	os_event_signal(stream->buffer_has_data_event);
 
 	return len;
 }
@@ -385,6 +397,12 @@ static int handle_socket_read(struct rtmp_stream *stream)
 	int ret = 0;
 	int recv_size = 0;
 	if (!stream->new_socket_loop) {
+		/* Rate-limit FIONREAD kernel polling to 20 Hz (50 ms) instead of every audio/video packet */
+		uint64_t now = os_gettime_ns();
+		if (now - stream->last_recv_check_ns < 50000000ULL)
+			return 0;
+		stream->last_recv_check_ns = now;
+
 #ifdef _WIN32
 		ret = ioctlsocket(stream->rtmp.m_sb.sb_socket, FIONREAD, (u_long *)&recv_size);
 #else
@@ -1056,6 +1074,8 @@ static int init_send(struct rtmp_stream *stream)
 			ideal_buffer_size = 131072;
 
 		stream->write_buf_size = ideal_buffer_size;
+		stream->write_buf_head = 0;
+		stream->write_buf_len = 0;
 		stream->write_buf = bmalloc(ideal_buffer_size);
 
 #ifndef _WIN32
@@ -1348,6 +1368,7 @@ static bool init_connect(struct rtmp_stream *stream)
 	stream->dropped_frames = 0;
 	stream->min_priority = 0;
 	stream->got_first_packet = false;
+	stream->last_recv_check_ns = 0;
 
 	settings = obs_output_get_settings(stream->output);
 	dstr_copy(&stream->path, obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_SERVER_URL));
