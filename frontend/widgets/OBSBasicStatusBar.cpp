@@ -209,8 +209,12 @@ void OBSBasicStatusBar::UpdateBandwidth()
 
 void OBSBasicStatusBar::UpdateCPUUsage()
 {
+	if (!isVisible()) {
+		return;
+	}
+
 	OBSBasic *main = qobject_cast<OBSBasic *>(parent());
-	if (!main) {
+	if (!main || main->isMinimized()) {
 		return;
 	}
 
@@ -239,27 +243,34 @@ void OBSBasicStatusBar::UpdateStreamTime()
 {
 	totalStreamSeconds++;
 
-	int seconds = totalStreamSeconds % 60;
-	int totalMinutes = totalStreamSeconds / 60;
-	int minutes = totalMinutes % 60;
-	int hours = totalMinutes / 60;
+	OBSBasic *main = qobject_cast<OBSBasic *>(parent());
+	const bool uiVisible = isVisible() && (!main || !main->isMinimized());
 
-	QString text = QString::asprintf("%02d:%02d:%02d", hours, minutes, seconds);
-	statusWidget->ui->streamTime->setText(text);
-	if (streamOutput && !statusWidget->ui->streamTime->isEnabled()) {
-		statusWidget->ui->streamTime->setDisabled(false);
+	if (uiVisible) {
+		int seconds = totalStreamSeconds % 60;
+		int totalMinutes = totalStreamSeconds / 60;
+		int minutes = totalMinutes % 60;
+		int hours = totalMinutes / 60;
+
+		QString text = QString::asprintf("%02d:%02d:%02d", hours, minutes, seconds);
+		statusWidget->ui->streamTime->setText(text);
+		if (streamOutput && !statusWidget->ui->streamTime->isEnabled()) {
+			statusWidget->ui->streamTime->setDisabled(false);
+		}
 	}
 
 	if (reconnectTimeout > 0) {
-		QString msg = QTStr("Basic.StatusBar.Reconnecting")
-				      .arg(QString::number(retries), QString::number(reconnectTimeout));
-		showMessage(msg);
+		if (uiVisible) {
+			QString msg = QTStr("Basic.StatusBar.Reconnecting")
+					      .arg(QString::number(retries), QString::number(reconnectTimeout));
+			showMessage(msg);
+			statusWidget->ui->statusIcon->setPixmap(disconnectedPixmap);
+		}
 		disconnected = true;
-		statusWidget->ui->statusIcon->setPixmap(disconnectedPixmap);
 		congestionArray.clear();
 		reconnectTimeout--;
 
-	} else if (retries > 0) {
+	} else if (retries > 0 && uiVisible) {
 		QString msg = QTStr("Basic.StatusBar.AttemptingReconnect");
 		showMessage(msg.arg(QString::number(retries)));
 	}
@@ -271,7 +282,9 @@ void OBSBasicStatusBar::UpdateStreamTime()
 		if (delaySecStarting > 0) {
 			--delaySecStarting;
 		}
-		UpdateDelayMsg();
+		if (uiVisible) {
+			UpdateDelayMsg();
+		}
 	}
 }
 
@@ -280,21 +293,27 @@ extern volatile bool recording_paused;
 void OBSBasicStatusBar::UpdateRecordTime()
 {
 	bool paused = os_atomic_load_bool(&recording_paused);
+	OBSBasic *main = qobject_cast<OBSBasic *>(parent());
+	const bool uiVisible = isVisible() && (!main || !main->isMinimized());
 
 	if (!paused) {
 		totalRecordSeconds++;
 
-		if (recordOutput && !statusWidget->ui->recordTime->isEnabled()) {
+		if (uiVisible && recordOutput && !statusWidget->ui->recordTime->isEnabled()) {
 			statusWidget->ui->recordTime->setDisabled(false);
 		}
 	} else {
-		statusWidget->ui->recordIcon->setPixmap(streamPauseIconToggle ? recordingPauseInactivePixmap
-									      : recordingPausePixmap);
+		if (uiVisible) {
+			statusWidget->ui->recordIcon->setPixmap(streamPauseIconToggle ? recordingPauseInactivePixmap
+										      : recordingPausePixmap);
+		}
 
 		streamPauseIconToggle = !streamPauseIconToggle;
 	}
 
-	UpdateRecordTimeLabel();
+	if (uiVisible) {
+		UpdateRecordTimeLabel();
+	}
 }
 
 void OBSBasicStatusBar::UpdateRecordTimeLabel()
@@ -467,7 +486,7 @@ void OBSBasicStatusBar::UpdateStatusBar()
 		UpdateRecordTime();
 	}
 
-	if (isVisible()) {
+	if (isVisible() && (!main || !main->isMinimized())) {
 		UpdateBandwidth();
 		UpdateDroppedFrames();
 	}

@@ -71,6 +71,11 @@ void dc_capture_init(struct dc_capture *capture, int x, int y, uint32_t width, u
 
 void dc_capture_free(struct dc_capture *capture)
 {
+	if (capture->cached_icon) {
+		DestroyIcon(capture->cached_icon);
+		capture->cached_icon = NULL;
+	}
+
 	if (capture->hdc) {
 		SelectObject(capture->hdc, capture->old_bmp);
 		DeleteDC(capture->hdc);
@@ -87,34 +92,48 @@ void dc_capture_free(struct dc_capture *capture)
 
 static void draw_cursor(struct dc_capture *capture, HDC hdc, HWND window)
 {
-	HICON icon;
-	ICONINFO ii;
 	CURSORINFO *ci = &capture->ci;
 	POINT win_pos = {capture->x, capture->y};
 
 	if (!(capture->ci.flags & CURSOR_SHOWING))
 		return;
 
-	icon = CopyIcon(capture->ci.hCursor);
-	if (!icon)
-		return;
+	/* Cache copied HICON and hotspot across frames while HCURSOR is unchanged
+	 * (avoids CopyIcon + GetIconInfo + 2x GDI bitmap alloc/free every frame). */
+	if (ci->hCursor != capture->last_cursor || !capture->cached_icon) {
+		if (capture->cached_icon) {
+			DestroyIcon(capture->cached_icon);
+			capture->cached_icon = NULL;
+		}
+		capture->last_cursor = ci->hCursor;
 
-	if (GetIconInfo(icon, &ii)) {
-		POINT pos;
+		HICON icon = CopyIcon(ci->hCursor);
+		if (!icon)
+			return;
 
-		if (window)
-			ClientToScreen(window, &win_pos);
-
-		pos.x = ci->ptScreenPos.x - (int)ii.xHotspot - win_pos.x;
-		pos.y = ci->ptScreenPos.y - (int)ii.yHotspot - win_pos.y;
-
-		DrawIconEx(hdc, pos.x, pos.y, icon, 0, 0, 0, NULL, DI_NORMAL);
-
-		DeleteObject(ii.hbmColor);
-		DeleteObject(ii.hbmMask);
+		ICONINFO ii;
+		if (GetIconInfo(icon, &ii)) {
+			capture->cursor_xhotspot = (int)ii.xHotspot;
+			capture->cursor_yhotspot = (int)ii.yHotspot;
+			if (ii.hbmColor)
+				DeleteObject(ii.hbmColor);
+			if (ii.hbmMask)
+				DeleteObject(ii.hbmMask);
+			capture->cached_icon = icon;
+		} else {
+			DestroyIcon(icon);
+			return;
+		}
 	}
 
-	DestroyIcon(icon);
+	POINT pos;
+	if (window)
+		ClientToScreen(window, &win_pos);
+
+	pos.x = ci->ptScreenPos.x - capture->cursor_xhotspot - win_pos.x;
+	pos.y = ci->ptScreenPos.y - capture->cursor_yhotspot - win_pos.y;
+
+	DrawIconEx(hdc, pos.x, pos.y, capture->cached_icon, 0, 0, 0, NULL, DI_NORMAL);
 }
 
 static inline HDC dc_capture_get_dc(struct dc_capture *capture)
@@ -159,7 +178,7 @@ void dc_capture_capture(struct dc_capture *capture, HWND window)
 
 	BitBlt(hdc, 0, 0, capture->width, capture->height, hdc_target, capture->x, capture->y, SRCCOPY);
 
-	ReleaseDC(NULL, hdc_target);
+	ReleaseDC(window, hdc_target);
 
 	if (capture->cursor_captured && !capture->cursor_hidden)
 		draw_cursor(capture, hdc, window);

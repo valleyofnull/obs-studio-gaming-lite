@@ -376,6 +376,8 @@ void flv_packet_mux(struct encoder_packet *packet, int32_t dts_offset, uint8_t *
 	struct serializer s;
 
 	array_output_serializer_init(&s, &data);
+	if (packet->size)
+		da_reserve(data.bytes, packet->size + 32);
 
 	if (packet->type == OBS_ENCODER_VIDEO)
 		flv_video(&s, dts_offset, packet, is_header);
@@ -392,16 +394,17 @@ void flv_packet_audio_ex(struct encoder_packet *packet, enum audio_id_t codec_id
 	struct array_output_data data;
 	struct serializer s;
 
-	array_output_serializer_init(&s, &data);
-
 	assert(packet->type == OBS_ENCODER_AUDIO);
+
+	if (!packet->data || !packet->size)
+		return;
+
+	array_output_serializer_init(&s, &data);
+	da_reserve(data.bytes, packet->size + 32);
 
 	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
 
 	bool is_multitrack = idx > 0;
-
-	if (!packet->data || !packet->size)
-		return;
 
 	int header_metadata_size = 5; // w8+wa4cc
 	if (is_multitrack)
@@ -447,6 +450,7 @@ void flv_packet_ex(struct encoder_packet *packet, enum video_id_t codec_id, int3
 	struct array_output_data data;
 	struct serializer s;
 	array_output_serializer_init(&s, &data);
+	da_reserve(data.bytes, packet->size + 32);
 
 	assert(packet->type == OBS_ENCODER_VIDEO);
 

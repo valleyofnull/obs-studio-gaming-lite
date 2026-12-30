@@ -2487,23 +2487,23 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 
 		gs_enable_blending(false);
 
-		gs_technique_begin(tech);
-		gs_technique_begin_pass(tech, 0);
-
+		/* Set parameters BEFORE gs_technique_begin_pass so upload_parameters()
+		 * does not overwrite limited-range uniforms with defaults and force a
+		 * redundant D3D11_MAP_WRITE_DISCARD constant-buffer upload every frame. */
 		if (tex[0])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image"), tex[0]);
+			gs_effect_set_texture(obs->video.conv_param_image, tex[0]);
 		if (tex[1])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image1"), tex[1]);
+			gs_effect_set_texture(obs->video.conv_param_image1, tex[1]);
 		if (tex[2])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image2"), tex[2]);
+			gs_effect_set_texture(obs->video.conv_param_image2, tex[2]);
 		if (tex[3])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image3"), tex[3]);
-		set_eparam(conv, "width", (float)cx);
-		set_eparam(conv, "height", (float)cy);
-		set_eparam(conv, "width_d2", (float)cx * 0.5f);
-		set_eparam(conv, "height_d2", (float)cy * 0.5f);
-		set_eparam(conv, "width_x2_i", 0.5f / (float)cx);
-		set_eparam(conv, "height_x2_i", 0.5f / (float)cy);
+			gs_effect_set_texture(obs->video.conv_param_image3, tex[3]);
+		gs_effect_set_float(obs->video.conv_param_width, (float)cx);
+		gs_effect_set_float(obs->video.conv_param_height, (float)cy);
+		gs_effect_set_float(obs->video.conv_param_width_d2, (float)cx * 0.5f);
+		gs_effect_set_float(obs->video.conv_param_height_d2, (float)cy * 0.5f);
+		gs_effect_set_float(obs->video.conv_param_width_x2_i, 0.5f / (float)cx);
+		gs_effect_set_float(obs->video.conv_param_height_x2_i, 0.5f / (float)cy);
 
 		/* BT.2408 says higher than 1000 isn't comfortable */
 		float hlg_peak_level = obs->video.hdr_nominal_peak_level;
@@ -2511,11 +2511,14 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			hlg_peak_level = 1000.f;
 
 		const float maximum_nits = (frame->trc == VIDEO_TRC_HLG) ? hlg_peak_level : 10000.f;
-		set_eparam(conv, "maximum_over_sdr_white_nits", maximum_nits / obs_get_video_sdr_white_level());
-		const float hlg_exponent = 0.2f + (0.42f * log10f(hlg_peak_level / 1000.f));
-		set_eparam(conv, "hlg_exponent", hlg_exponent);
-		set_eparam(conv, "hdr_lw", (float)frame->max_luminance);
-		set_eparam(conv, "hdr_lmax", obs_get_video_hdr_nominal_peak_level());
+		gs_effect_set_float(obs->video.conv_param_maximum_over_sdr_white_nits,
+				    maximum_nits / obs_get_video_sdr_white_level());
+		const float hlg_exponent = (frame->trc == VIDEO_TRC_HLG)
+						   ? (0.2f + (0.42f * log10f(hlg_peak_level / 1000.f)))
+						   : 0.2f;
+		gs_effect_set_float(obs->video.conv_param_hlg_exponent, hlg_exponent);
+		gs_effect_set_float(obs->video.conv_param_hdr_lw, (float)frame->max_luminance);
+		gs_effect_set_float(obs->video.conv_param_hdr_lmax, obs_get_video_hdr_nominal_peak_level());
 
 		struct vec4 vec0, vec1, vec2;
 		vec4_set(&vec0, frame->color_matrix[0], frame->color_matrix[1], frame->color_matrix[2],
@@ -2524,15 +2527,18 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			 frame->color_matrix[7]);
 		vec4_set(&vec2, frame->color_matrix[8], frame->color_matrix[9], frame->color_matrix[10],
 			 frame->color_matrix[11]);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec0"), &vec0);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec1"), &vec1);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec2"), &vec2);
+		gs_effect_set_vec4(obs->video.conv_param_color_vec0, &vec0);
+		gs_effect_set_vec4(obs->video.conv_param_color_vec1, &vec1);
+		gs_effect_set_vec4(obs->video.conv_param_color_vec2, &vec2);
 		if (!frame->full_range) {
-			gs_eparam_t *min_param = gs_effect_get_param_by_name(conv, "color_range_min");
-			gs_effect_set_val(min_param, frame->color_range_min, sizeof(float) * 3);
-			gs_eparam_t *max_param = gs_effect_get_param_by_name(conv, "color_range_max");
-			gs_effect_set_val(max_param, frame->color_range_max, sizeof(float) * 3);
+			gs_effect_set_val(obs->video.conv_param_color_range_min, frame->color_range_min,
+					  sizeof(float) * 3);
+			gs_effect_set_val(obs->video.conv_param_color_range_max, frame->color_range_max,
+					  sizeof(float) * 3);
 		}
+
+		gs_technique_begin(tech);
+		gs_technique_begin_pass(tech, 0);
 
 		gs_load_vertexbuffer(NULL);
 		gs_load_indexbuffer(NULL);
@@ -4044,6 +4050,7 @@ static inline void reset_resampler(obs_source_t *source, const struct obs_source
 	source->resampler = NULL;
 	source->resample_offset = 0;
 	source->fast_deinterleave_f32 = false;
+	source->fast_mono_upmix_f32 = false;
 
 	if (source->sample_info.samples_per_sec == obs_info->samples_per_sec &&
 	    source->sample_info.format == obs_info->format && source->sample_info.speakers == obs_info->speakers) {
@@ -4051,14 +4058,24 @@ static inline void reset_resampler(obs_source_t *source, const struct obs_source
 		return;
 	}
 
-	/* Direct SIMD deinterleave fast-path for Windows WASAPI (48kHz interleaved float -> planar float):
+	/* Direct SIMD deinterleave & mono-upmix fast-path for Windows WASAPI (48kHz float -> planar float):
 	 * eliminates FFmpeg SwrContext overhead and double memcpy on every 10ms audio packet. */
 	if (source->sample_info.samples_per_sec == obs_info->samples_per_sec &&
-	    source->sample_info.speakers == obs_info->speakers && obs_info->format == AUDIO_FORMAT_FLOAT_PLANAR &&
-	    source->sample_info.format == AUDIO_FORMAT_FLOAT) {
-		source->fast_deinterleave_f32 = true;
-		source->audio_failed = false;
-		return;
+	    obs_info->format == AUDIO_FORMAT_FLOAT_PLANAR) {
+		if (source->sample_info.speakers == obs_info->speakers &&
+		    source->sample_info.format == AUDIO_FORMAT_FLOAT) {
+			source->fast_deinterleave_f32 = true;
+			source->audio_failed = false;
+			return;
+		}
+		if (source->sample_info.speakers == SPEAKERS_MONO &&
+		    (source->sample_info.format == AUDIO_FORMAT_FLOAT ||
+		     source->sample_info.format == AUDIO_FORMAT_FLOAT_PLANAR)) {
+			source->fast_deinterleave_f32 = true;
+			source->fast_mono_upmix_f32 = true;
+			source->audio_failed = false;
+			return;
+		}
 	}
 
 	source->resampler = audio_resampler_create(&output_info, &source->sample_info);
@@ -4088,7 +4105,21 @@ static void deinterleave_float_audio_data(obs_source_t *source, const uint8_t *c
 		source->audio_storage_size = size;
 
 	const float *src = (const float *)data[0];
-	if (channels == 1) {
+	if (source->fast_mono_upmix_f32) {
+		const struct audio_output_info *obs_info = audio_output_get_info(obs->audio.audio);
+		const size_t lfe_idx = (obs_info->speakers == SPEAKERS_2POINT1) ? 2
+				       : (obs_info->speakers == SPEAKERS_4POINT1 ||
+					  obs_info->speakers == SPEAKERS_5POINT1 ||
+					  obs_info->speakers == SPEAKERS_7POINT1)
+					       ? 3
+					       : (size_t)-1;
+		for (size_t c = 0; c < channels; c++) {
+			if (c == lfe_idx)
+				memset(source->audio_data.data[c], 0, size);
+			else
+				memcpy(source->audio_data.data[c], src, size);
+		}
+	} else if (channels == 1) {
 		memcpy(source->audio_data.data[0], src, size);
 	} else if (channels == 2) {
 		float *dst_l = (float *)source->audio_data.data[0];

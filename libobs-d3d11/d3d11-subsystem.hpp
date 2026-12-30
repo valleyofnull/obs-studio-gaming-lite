@@ -778,6 +778,7 @@ struct gs_duplicator : gs_obj {
 	int idx;
 	long refs;
 	bool updated;
+	std::vector<uint8_t> metadataBuf;
 
 	void Start();
 
@@ -825,6 +826,8 @@ struct gs_swap_chain : gs_obj {
 	HANDLE hWaitable = NULL;
 	bool occluded = false;
 	bool allowTearing = false;
+	uint64_t lastOcclusionCheckNs = 0;
+	bool cachedWindowOccluded = false;
 
 	void InitTarget(uint32_t cx, uint32_t cy);
 	void InitZStencilBuffer(uint32_t cx, uint32_t cy);
@@ -1009,6 +1012,8 @@ struct gs_device {
 	ID3D11ShaderResourceView *boundSRVs[GS_MAX_TEXTURES] = {};
 	ID3D11Resource *boundSRVResources[GS_MAX_TEXTURES] = {};
 	ID3D11SamplerState *boundSamplers[GS_MAX_TEXTURES] = {};
+	ID3D11Buffer *boundVertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+	uint32_t boundVertexStrides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
 	bool pixelShaderSamplersDirty = false;
 	bool viewportValid = false;
 	bool scissorRectValid = false;

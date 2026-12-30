@@ -21,6 +21,18 @@
 #ifdef ENABLE_HEVC
 #include <obs-hevc.h>
 #endif
+#ifdef _WIN32
+#define COBJMACROS
+#include <d3d11.h>
+#include <dxgi.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+static const GUID dshow_IID_IDXGIDevice1 = {
+	0x77db970f, 0x6276, 0x48ba, {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}};
+#endif
 
 enum AVHWDeviceType hw_priority[] = {
 	AV_HWDEVICE_TYPE_D3D11VA,
@@ -48,20 +60,53 @@ static void init_hw_decoder(struct ffmpeg_decode *d)
 {
 	enum AVHWDeviceType *priority = hw_priority;
 	AVBufferRef *hw_ctx = NULL;
+	enum AVHWDeviceType chosen_type = AV_HWDEVICE_TYPE_NONE;
 
 	while (*priority != AV_HWDEVICE_TYPE_NONE) {
 		if (has_hw_type(d->codec, *priority)) {
-			int ret = av_hwdevice_ctx_create(&hw_ctx, *priority, NULL, NULL, 0);
-			if (ret == 0)
+			int ret = -1;
+#ifdef _WIN32
+			if (*priority == AV_HWDEVICE_TYPE_D3D11VA) {
+				struct obs_video_info ovi;
+				if (obs_get_video_info(&ovi)) {
+					char dev_str[16];
+					snprintf(dev_str, sizeof(dev_str), "%u", ovi.adapter);
+					ret = av_hwdevice_ctx_create(&hw_ctx, *priority, dev_str, NULL, 0);
+				}
+			}
+#endif
+			if (ret != 0 || !hw_ctx)
+				ret = av_hwdevice_ctx_create(&hw_ctx, *priority, NULL, NULL, 0);
+			if (ret == 0 && hw_ctx) {
+				chosen_type = *priority;
 				break;
+			}
 		}
 
 		priority++;
 	}
 
 	if (hw_ctx) {
+#ifdef _WIN32
+		if (chosen_type == AV_HWDEVICE_TYPE_D3D11VA && hw_ctx->data) {
+			AVHWDeviceContext *hwdev = (AVHWDeviceContext *)hw_ctx->data;
+			AVD3D11VADeviceContext *d3d11_ctx = (AVD3D11VADeviceContext *)hwdev->hwctx;
+			if (d3d11_ctx && d3d11_ctx->device) {
+				IDXGIDevice1 *dxgi_dev1 = NULL;
+				if (SUCCEEDED(ID3D11Device_QueryInterface(d3d11_ctx->device, &dshow_IID_IDXGIDevice1,
+									  (void **)&dxgi_dev1)) &&
+				    dxgi_dev1) {
+					IDXGIDevice1_SetMaximumFrameLatency(dxgi_dev1, 1);
+					IDXGIDevice1_Release(dxgi_dev1);
+				}
+			}
+		}
+#else
+		UNUSED_PARAMETER(chosen_type);
+#endif
 		d->hw_device_ctx = hw_ctx;
 		d->decoder->hw_device_ctx = av_buffer_ref(hw_ctx);
+		d->decoder->extra_hw_frames = 2;
 		d->hw = true;
 	}
 }
@@ -71,12 +116,15 @@ int ffmpeg_decode_init(struct ffmpeg_decode *decode, enum AVCodecID id, bool use
 	int ret;
 
 	memset(decode, 0, sizeof(*decode));
+	decode->use_hw_requested = use_hw;
 
 	decode->codec = avcodec_find_decoder(id);
 	if (!decode->codec)
 		return -1;
 
 	decode->decoder = avcodec_alloc_context3(decode->codec);
+	if (!decode->decoder)
+		return -1;
 
 	if (use_hw)
 		init_hw_decoder(decode);
@@ -89,11 +137,20 @@ int ffmpeg_decode_init(struct ffmpeg_decode *decode, enum AVCodecID id, bool use
 		return ret;
 	}
 
+	decode->packet = av_packet_alloc();
+	if (!decode->packet) {
+		ffmpeg_decode_free(decode);
+		return -1;
+	}
+
 	return 0;
 }
 
 void ffmpeg_decode_free(struct ffmpeg_decode *decode)
 {
+	if (decode->packet)
+		av_packet_free(&decode->packet);
+
 	if (decode->hw_frame)
 		av_frame_free(&decode->hw_frame);
 
@@ -105,6 +162,13 @@ void ffmpeg_decode_free(struct ffmpeg_decode *decode)
 
 	if (decode->hw_device_ctx)
 		av_buffer_unref(&decode->hw_device_ctx);
+
+#ifdef _WIN32
+	if (decode->d3d11_stage) {
+		ID3D11Texture2D_Release((ID3D11Texture2D *)decode->d3d11_stage);
+		decode->d3d11_stage = NULL;
+	}
+#endif
 
 	if (decode->packet_buffer)
 		bfree(decode->packet_buffer);
@@ -228,13 +292,13 @@ bool ffmpeg_decode_audio(struct ffmpeg_decode *decode, uint8_t *data, size_t siz
 	}
 
 	if (data && size) {
-		AVPacket *packet = av_packet_alloc();
-		packet->data = decode->packet_buffer;
-		packet->size = (int)size;
+		av_packet_unref(decode->packet);
+		decode->packet->data = decode->packet_buffer;
+		decode->packet->size = (int)size;
 
-		ret = avcodec_send_packet(decode->decoder, packet);
+		ret = avcodec_send_packet(decode->decoder, decode->packet);
 
-		av_packet_free(&packet);
+		av_packet_unref(decode->packet);
 	}
 	if (ret == 0)
 		ret = avcodec_receive_frame(decode->decoder, decode->frame);
@@ -285,6 +349,156 @@ static enum video_colorspace convert_color_space(enum AVColorSpace s, enum AVCol
 	}
 }
 
+#ifdef _WIN32
+static inline void dshow_copy_wc_row(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+#ifdef __AVX2__
+	size_t i = 0;
+	uintptr_t src_addr = (uintptr_t)src;
+	size_t misalign = (32u - (src_addr & 31u)) & 31u;
+	if (misalign > bytes)
+		misalign = bytes;
+	if (misalign) {
+		memcpy(dst, src, misalign);
+		i = misalign;
+	}
+	for (; (i + 64) <= bytes; i += 64) {
+		__m256i v0 = _mm256_stream_load_si256((const __m256i *)(src + i));
+		__m256i v1 = _mm256_stream_load_si256((const __m256i *)(src + i + 32));
+		_mm256_storeu_si256((__m256i *)(dst + i), v0);
+		_mm256_storeu_si256((__m256i *)(dst + i + 32), v1);
+	}
+	for (; (i + 32) <= bytes; i += 32) {
+		__m256i v0 = _mm256_stream_load_si256((const __m256i *)(src + i));
+		_mm256_storeu_si256((__m256i *)(dst + i), v0);
+	}
+	if (i < bytes) {
+		memcpy(dst + i, src + i, bytes - i);
+	}
+#else
+	memcpy(dst, src, bytes);
+#endif
+}
+
+static bool dshow_transfer_d3d11va_fast(struct ffmpeg_decode *d)
+{
+	if (d->hw_frame->format != AV_PIX_FMT_D3D11 || !d->hw_frame->hw_frames_ctx || !d->hw_frame->data[0])
+		return false;
+
+	AVHWFramesContext *frames_ctx = (AVHWFramesContext *)d->hw_frame->hw_frames_ctx->data;
+	if (!frames_ctx || !frames_ctx->device_ctx || !frames_ctx->device_ctx->hwctx)
+		return false;
+
+	enum AVPixelFormat sw_fmt = frames_ctx->sw_format;
+	if (sw_fmt != AV_PIX_FMT_NV12 && sw_fmt != AV_PIX_FMT_P010)
+		return false;
+
+	AVD3D11VADeviceContext *d3d11_ctx = (AVD3D11VADeviceContext *)frames_ctx->device_ctx->hwctx;
+	if (!d3d11_ctx->device || !d3d11_ctx->device_context)
+		return false;
+
+	ID3D11Texture2D *src_tex = (ID3D11Texture2D *)d->hw_frame->data[0];
+	UINT subresource = (UINT)(intptr_t)d->hw_frame->data[1];
+
+	D3D11_TEXTURE2D_DESC src_desc;
+	ID3D11Texture2D_GetDesc(src_tex, &src_desc);
+
+	const uint32_t w = (uint32_t)d->hw_frame->width;
+	const uint32_t h = (uint32_t)d->hw_frame->height;
+	if (!w || !h || w > src_desc.Width || h > src_desc.Height)
+		return false;
+
+	if (!d->d3d11_stage || d->d3d11_stage_w != src_desc.Width || d->d3d11_stage_h != src_desc.Height ||
+	    d->d3d11_stage_fmt != (int)src_desc.Format) {
+		if (d->d3d11_stage) {
+			ID3D11Texture2D_Release((ID3D11Texture2D *)d->d3d11_stage);
+			d->d3d11_stage = NULL;
+		}
+		D3D11_TEXTURE2D_DESC stage_desc = {0};
+		stage_desc.Width = src_desc.Width;
+		stage_desc.Height = src_desc.Height;
+		stage_desc.MipLevels = 1;
+		stage_desc.ArraySize = 1;
+		stage_desc.Format = src_desc.Format;
+		stage_desc.SampleDesc.Count = 1;
+		stage_desc.Usage = D3D11_USAGE_STAGING;
+		stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+		ID3D11Texture2D *new_stage = NULL;
+		if (FAILED(ID3D11Device_CreateTexture2D(d3d11_ctx->device, &stage_desc, NULL, &new_stage)))
+			return false;
+		d->d3d11_stage = new_stage;
+		d->d3d11_stage_w = src_desc.Width;
+		d->d3d11_stage_h = src_desc.Height;
+		d->d3d11_stage_fmt = (int)src_desc.Format;
+	}
+
+	if (d->frame->format != sw_fmt || d->frame->width != (int)w || d->frame->height != (int)h || !d->frame->buf[0] ||
+	    !av_frame_is_writable(d->frame)) {
+		av_frame_unref(d->frame);
+		d->frame->format = sw_fmt;
+		d->frame->width = (int)w;
+		d->frame->height = (int)h;
+		if (av_frame_get_buffer(d->frame, 32) < 0)
+			return false;
+	}
+
+	ID3D11Texture2D *stage_tex = (ID3D11Texture2D *)d->d3d11_stage;
+	D3D11_MAPPED_SUBRESOURCE mapped = {0};
+
+	if (d3d11_ctx->lock)
+		d3d11_ctx->lock(d3d11_ctx->lock_ctx);
+
+	D3D11_BOX box = {0, 0, 0, w, h, 1};
+	ID3D11DeviceContext_CopySubresourceRegion(d3d11_ctx->device_context, (ID3D11Resource *)stage_tex, 0, 0, 0, 0,
+						  (ID3D11Resource *)src_tex, subresource, &box);
+
+	HRESULT hr = ID3D11DeviceContext_Map(d3d11_ctx->device_context, (ID3D11Resource *)stage_tex, 0, D3D11_MAP_READ,
+					     0, &mapped);
+	if (SUCCEEDED(hr)) {
+		const size_t bpp = (sw_fmt == AV_PIX_FMT_P010) ? 2 : 1;
+		const size_t row_bytes = (size_t)w * bpp;
+		const uint8_t *src_y = (const uint8_t *)mapped.pData;
+		uint8_t *dst_y = d->frame->data[0];
+		if ((size_t)mapped.RowPitch == row_bytes && (size_t)d->frame->linesize[0] == row_bytes) {
+			dshow_copy_wc_row(dst_y, src_y, (size_t)h * row_bytes);
+		} else {
+			for (uint32_t y = 0; y < h; y++) {
+				dshow_copy_wc_row(dst_y + (size_t)y * d->frame->linesize[0],
+						  src_y + (size_t)y * mapped.RowPitch, row_bytes);
+			}
+		}
+		const uint8_t *src_uv = src_y + (size_t)src_desc.Height * mapped.RowPitch;
+		uint8_t *dst_uv = d->frame->data[1];
+		const uint32_t uv_h = h / 2;
+		if ((size_t)mapped.RowPitch == row_bytes && (size_t)d->frame->linesize[1] == row_bytes) {
+			dshow_copy_wc_row(dst_uv, src_uv, (size_t)uv_h * row_bytes);
+		} else {
+			for (uint32_t y = 0; y < uv_h; y++) {
+				dshow_copy_wc_row(dst_uv + (size_t)y * d->frame->linesize[1],
+						  src_uv + (size_t)y * mapped.RowPitch, row_bytes);
+			}
+		}
+		ID3D11DeviceContext_Unmap(d3d11_ctx->device_context, (ID3D11Resource *)stage_tex, 0);
+	}
+
+	if (d3d11_ctx->unlock)
+		d3d11_ctx->unlock(d3d11_ctx->lock_ctx);
+
+	if (FAILED(hr))
+		return false;
+
+	while (d->frame->nb_side_data > 0) {
+		av_frame_remove_side_data(d->frame, d->frame->side_data[0]->type);
+	}
+	if (av_frame_copy_props(d->frame, d->hw_frame) < 0)
+		return false;
+
+	av_frame_unref(d->hw_frame);
+	return true;
+}
+#endif
+
 bool ffmpeg_decode_video(struct ffmpeg_decode *decode, uint8_t *data, size_t size, long long *ts,
 			 enum video_colorspace cs, enum video_range_type range, struct obs_source_frame2 *frame,
 			 bool *got_output)
@@ -311,29 +525,29 @@ bool ffmpeg_decode_video(struct ffmpeg_decode *decode, uint8_t *data, size_t siz
 
 	out_frame = decode->hw ? decode->hw_frame : decode->frame;
 
-	AVPacket *packet = av_packet_alloc();
-	packet->data = decode->packet_buffer;
-	packet->size = (int)size;
-	packet->pts = *ts;
+	av_packet_unref(decode->packet);
+	decode->packet->data = decode->packet_buffer;
+	decode->packet->size = (int)size;
+	decode->packet->pts = *ts;
 
 	switch (decode->codec->id) {
 	case AV_CODEC_ID_H264:
 		if (obs_avc_keyframe(data, size))
-			packet->flags |= AV_PKT_FLAG_KEY;
+			decode->packet->flags |= AV_PKT_FLAG_KEY;
 #ifdef ENABLE_HEVC
 		break;
 	case AV_CODEC_ID_HEVC:
 		if (obs_hevc_keyframe(data, size))
-			packet->flags |= AV_PKT_FLAG_KEY;
+			decode->packet->flags |= AV_PKT_FLAG_KEY;
 #endif
 	}
 
-	ret = avcodec_send_packet(decode->decoder, packet);
+	ret = avcodec_send_packet(decode->decoder, decode->packet);
 	if (ret == 0) {
 		ret = avcodec_receive_frame(decode->decoder, out_frame);
 	}
 
-	av_packet_free(&packet);
+	av_packet_unref(decode->packet);
 
 	got_frame = (ret == 0);
 
@@ -345,11 +559,24 @@ bool ffmpeg_decode_video(struct ffmpeg_decode *decode, uint8_t *data, size_t siz
 	else if (!got_frame)
 		return true;
 
+	/* Hidden source inter-frame decode path: keep decoder reference state intact
+	 * without burning GPU->CPU staging readback or memcpy bandwidth. */
+	if (!frame) {
+		if (decode->hw)
+			av_frame_unref(decode->hw_frame);
+		return true;
+	}
+
 	if (got_frame && decode->hw) {
-		ret = av_hwframe_transfer_data(decode->frame, out_frame, 0);
-		av_frame_unref(decode->hw_frame);
-		if (ret < 0) {
-			return false;
+#ifdef _WIN32
+		if (!dshow_transfer_d3d11va_fast(decode))
+#endif
+		{
+			ret = av_hwframe_transfer_data(decode->frame, out_frame, 0);
+			av_frame_unref(decode->hw_frame);
+			if (ret < 0) {
+				return false;
+			}
 		}
 	}
 

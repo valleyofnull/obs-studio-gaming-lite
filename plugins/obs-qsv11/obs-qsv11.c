@@ -89,8 +89,6 @@ struct obs_qsv {
 	qsv_param_t params;
 	qsv_t *context;
 
-	DARRAY(uint8_t) packet_data;
-
 	uint8_t *extra_data;
 	uint8_t *sei;
 
@@ -161,7 +159,6 @@ static void obs_qsv_destroy(void *data)
 		if (obsqsv->encode_lock_init) {
 			pthread_mutex_destroy(&obsqsv->encode_lock);
 		}
-		da_free(obsqsv->packet_data);
 		bfree(obsqsv);
 	}
 }
@@ -1012,11 +1009,10 @@ static void parse_packet(struct obs_qsv *obsqsv, struct encoder_packet *packet, 
 		return;
 	}
 
-	da_resize(obsqsv->packet_data, 0);
-	da_push_back_array(obsqsv->packet_data, &pBS->Data[pBS->DataOffset], pBS->DataLength);
+	UNUSED_PARAMETER(obsqsv);
 
-	packet->data = obsqsv->packet_data.array;
-	packet->size = obsqsv->packet_data.num;
+	packet->data = &pBS->Data[pBS->DataOffset];
+	packet->size = pBS->DataLength;
 	packet->type = OBS_ENCODER_VIDEO;
 	packet->pts = ts_mfx_to_obs((mfxI64)pBS->TimeStamp, voi);
 	packet->keyframe = (pBS->FrameType & MFX_FRAMETYPE_IDR);
@@ -1035,8 +1031,8 @@ static void parse_packet(struct obs_qsv *obsqsv, struct encoder_packet *packet, 
 
 	/* ------------------------------------ */
 
-	start = obsqsv->packet_data.array;
-	end = start + obsqsv->packet_data.num;
+	start = packet->data;
+	end = start + packet->size;
 
 	start = (uint8_t *)obs_avc_find_startcode(start, end);
 	while (true) {
@@ -1084,11 +1080,10 @@ static void parse_packet_av1(struct obs_qsv *obsqsv, struct encoder_packet *pack
 		return;
 	}
 
-	da_resize(obsqsv->packet_data, 0);
-	da_push_back_array(obsqsv->packet_data, &pBS->Data[pBS->DataOffset], pBS->DataLength);
+	UNUSED_PARAMETER(obsqsv);
 
-	packet->data = obsqsv->packet_data.array;
-	packet->size = obsqsv->packet_data.num;
+	packet->data = &pBS->Data[pBS->DataOffset];
+	packet->size = pBS->DataLength;
 	packet->type = OBS_ENCODER_VIDEO;
 	packet->pts = ts_mfx_to_obs((mfxI64)pBS->TimeStamp, voi);
 	packet->keyframe = (pBS->FrameType & MFX_FRAMETYPE_IDR);
@@ -1127,11 +1122,10 @@ static void parse_packet_hevc(struct obs_qsv *obsqsv, struct encoder_packet *pac
 		return;
 	}
 
-	da_resize(obsqsv->packet_data, 0);
-	da_push_back_array(obsqsv->packet_data, &pBS->Data[pBS->DataOffset], pBS->DataLength);
+	UNUSED_PARAMETER(obsqsv);
 
-	packet->data = obsqsv->packet_data.array;
-	packet->size = obsqsv->packet_data.num;
+	packet->data = &pBS->Data[pBS->DataOffset];
+	packet->size = pBS->DataLength;
 	packet->type = OBS_ENCODER_VIDEO;
 	packet->pts = ts_mfx_to_obs((mfxI64)pBS->TimeStamp, voi);
 	packet->keyframe = (pBS->FrameType & MFX_FRAMETYPE_IDR);

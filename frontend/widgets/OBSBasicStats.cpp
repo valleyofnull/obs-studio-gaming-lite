@@ -268,6 +268,11 @@ void OBSBasicStats::InitializeValues()
 
 void OBSBasicStats::Update()
 {
+	const QWidget *topWin = window();
+	if (!isVisible() || (topWin && topWin->isMinimized())) {
+		return;
+	}
+
 	OBSBasic *main = OBSBasic::Get();
 
 	/* TODO: Un-hardcode */
@@ -312,7 +317,12 @@ void OBSBasicStats::Update()
 #define MBYTE (1024ULL * 1024ULL)
 #define GBYTE (1024ULL * 1024ULL * 1024ULL)
 #define TBYTE (1024ULL * 1024ULL * 1024ULL * 1024ULL)
-	num_bytes = os_get_free_disk_space(path);
+	uint64_t nowNs = os_gettime_ns();
+	bool recActive = recOutput && obs_output_active(recOutput);
+	if (recActive || lastDiskCheckNs == 0 || (nowNs - lastDiskCheckNs) >= 10000000000ULL) {
+		num_bytes = os_get_free_disk_space(path);
+		lastDiskCheckNs = nowNs;
+	}
 	QString abrv = QStringLiteral(" MB");
 	long double num;
 
@@ -473,7 +483,10 @@ void OBSBasicStats::RecordingTimeLeft()
 
 void OBSBasicStats::Reset()
 {
-	timer.start();
+	if (isVisible()) {
+		timer.start();
+	}
+	lastDiskCheckNs = 0;
 
 	first_encoded = 0xFFFFFFFF;
 	first_skipped = 0xFFFFFFFF;
@@ -593,6 +606,7 @@ void OBSBasicStats::OutputLabels::Reset(obs_output_t *output)
 void OBSBasicStats::showEvent(QShowEvent *)
 {
 	timer.start(TIMER_INTERVAL);
+	Update();
 }
 
 void OBSBasicStats::hideEvent(QHideEvent *)

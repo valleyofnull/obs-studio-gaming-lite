@@ -259,9 +259,10 @@ RTMPPacket_Alloc(RTMPPacket *p, uint32_t nSize)
         return FALSE;
 #endif
 
-    ptr = calloc(1, nSize + RTMP_MAX_HEADER_SIZE);
+    ptr = malloc((size_t)nSize + RTMP_MAX_HEADER_SIZE);
     if (!ptr)
         return FALSE;
+    memset(ptr, 0, RTMP_MAX_HEADER_SIZE);
     p->m_body = ptr + RTMP_MAX_HEADER_SIZE;
     p->m_nBytesRead = 0;
     return TRUE;
@@ -4096,7 +4097,6 @@ RTMP_SendPacket(RTMP *r, RTMPPacket *packet, int queue)
     uint32_t t;
     char *buffer, *tbuf = NULL, *toff = NULL;
     int nChunkSize;
-    int tlen;
 
     if (packet->m_nChannel >= r->m_channelsAllocatedOut)
     {
@@ -4223,17 +4223,31 @@ RTMP_SendPacket(RTMP *r, RTMPPacket *packet, int queue)
 
     RTMP_Log(RTMP_LOGDEBUG2, "%s: fd=%d, size=%d", __FUNCTION__, (int)r->m_sb.sb_socket,
              nSize);
-    /* send all chunks in one HTTP request */
-    if (r->Link.protocol & RTMP_FEATURE_HTTP)
+    /* Coalesce multi-chunk packets into a reusable buffer so we issue a single
+     * WriteN() call instead of one send/TLS/mutex syscall per 4 KB chunk. */
+    if (nSize > nChunkSize)
     {
-        int chunks = (nSize+nChunkSize-1) / nChunkSize;
-        if (chunks > 1)
+        size_t chunks = ((size_t)nSize + (size_t)nChunkSize - 1) / (size_t)nChunkSize;
+        size_t extTsBytes = (t >= 0xffffff) ? 4 : 0;
+        size_t need = (size_t)hSize + (size_t)nSize + (chunks - 1) * ((size_t)cSize + 1 + extTsBytes);
+        if (need > r->m_sendBufCap)
         {
-            tlen = chunks * (cSize + 1) + nSize + hSize;
-            tbuf = malloc(tlen);
-            if (!tbuf)
-                return FALSE;
+            size_t newCap = need < 65536 ? 65536 : need + (need >> 2);
+            char *nb = realloc(r->m_sendBuf, newCap);
+            if (nb)
+            {
+                r->m_sendBuf = nb;
+                r->m_sendBufCap = newCap;
+            }
+        }
+        if (r->m_sendBuf && need <= r->m_sendBufCap)
+        {
+            tbuf = r->m_sendBuf;
             toff = tbuf;
+        }
+        else if (r->Link.protocol & RTMP_FEATURE_HTTP)
+        {
+            return FALSE;
         }
     }
     while (nSize + hSize)
@@ -4289,9 +4303,7 @@ RTMP_SendPacket(RTMP *r, RTMPPacket *packet, int queue)
     }
     if (tbuf)
     {
-        int wrote = WriteN(r, tbuf, toff-tbuf);
-        free(tbuf);
-        tbuf = NULL;
+        int wrote = WriteN(r, tbuf, (int)(toff - tbuf));
         if (!wrote)
             return FALSE;
     }
@@ -4421,6 +4433,10 @@ RTMP_Close(RTMP *r)
     r->m_bCustomSend = 0;
     r->m_customSendFunc = NULL;
     r->m_customSendParam = NULL;
+
+    free(r->m_sendBuf);
+    r->m_sendBuf = NULL;
+    r->m_sendBufCap = 0;
 
 #if defined(CRYPTO) || defined(USE_ONLY_MD5)
     if (!(r->Link.protocol & RTMP_FEATURE_WRITE) || (r->Link.pFlags & RTMP_PUB_CLEAN))

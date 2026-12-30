@@ -302,6 +302,11 @@ struct obs_display {
 	uint32_t background_color;
 	uint32_t max_fps;
 	uint64_t last_render_ns;
+#ifdef _WIN32
+	void *window_hwnd;
+	uint64_t last_occlusion_check_ns;
+	bool cached_occluded;
+#endif
 	gs_swapchain_t *swap;
 	pthread_mutex_t draw_callbacks_mutex;
 	pthread_mutex_t draw_info_mutex;
@@ -314,6 +319,7 @@ struct obs_display {
 
 extern bool obs_display_init(struct obs_display *display, const struct gs_init_data *graphics_data);
 extern void obs_display_free(struct obs_display *display);
+extern bool obs_any_display_will_render(uint64_t now_ns);
 
 /* ------------------------------------------------------------------------- */
 /* core */
@@ -923,6 +929,7 @@ struct obs_source {
 	struct resample_info sample_info;
 	audio_resampler_t *resampler;
 	bool fast_deinterleave_f32;
+	bool fast_mono_upmix_f32;
 	uint32_t audio_rendered_mixes;
 	uint32_t audio_buf_zeroed_mask;
 	pthread_mutex_t audio_actions_mutex;

@@ -231,12 +231,13 @@ EXPORT void gs_duplicator_destroy(gs_duplicator_t *duplicator)
 	}
 }
 
-static inline void copy_texture(gs_duplicator_t *d, ID3D11Texture2D *tex)
+static inline void copy_texture(gs_duplicator_t *d, ID3D11Texture2D *tex, const DXGI_OUTDUPL_FRAME_INFO &info)
 {
 	D3D11_TEXTURE2D_DESC desc;
 	tex->GetDesc(&desc);
 	const gs_color_format format = ConvertDXGITextureFormat(desc.Format);
 	const gs_color_format general_format = gs_generalize_format(format);
+	bool recreated = false;
 
 	if (!d->texture || (d->texture->width != desc.Width) || (d->texture->height != desc.Height) ||
 	    (d->texture->format != general_format)) {
@@ -246,11 +247,57 @@ static inline void copy_texture(gs_duplicator_t *d, ID3D11Texture2D *tex)
 		d->color_space =
 			d->hdr ? GS_CS_709_SCRGB
 			       : ((desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? GS_CS_SRGB_16F : GS_CS_SRGB);
+		recreated = true;
 	}
 
-	if (d->texture) {
-		d->device->context->CopyResource(d->texture->texture, tex);
+	if (!d->texture)
+		return;
+
+	/* Partial dirty-rect copy when only small regions changed (0 move rects, < 1/3 screen area) */
+	if (!recreated && info.TotalMetadataBufferSize > 0) {
+		if (d->metadataBuf.size() < info.TotalMetadataBufferSize)
+			d->metadataBuf.resize(info.TotalMetadataBufferSize);
+
+		UINT moveSize = 0;
+		HRESULT hrMove = d->duplicator->GetFrameMoveRects(
+			info.TotalMetadataBufferSize, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT *>(d->metadataBuf.data()),
+			&moveSize);
+		if (SUCCEEDED(hrMove) && moveSize == 0) {
+			UINT dirtySize = 0;
+			HRESULT hrDirty = d->duplicator->GetFrameDirtyRects(
+				info.TotalMetadataBufferSize, reinterpret_cast<RECT *>(d->metadataBuf.data()),
+				&dirtySize);
+			const UINT numDirty = dirtySize / sizeof(RECT);
+			if (SUCCEEDED(hrDirty) && numDirty > 0) {
+				const RECT *rects = reinterpret_cast<const RECT *>(d->metadataBuf.data());
+				uint64_t dirtyPixels = 0;
+				for (UINT i = 0; i < numDirty; i++) {
+					if (rects[i].right > rects[i].left && rects[i].bottom > rects[i].top)
+						dirtyPixels += (uint64_t)(rects[i].right - rects[i].left) *
+							       (uint64_t)(rects[i].bottom - rects[i].top);
+				}
+				const uint64_t totalPixels = (uint64_t)desc.Width * (uint64_t)desc.Height;
+				if (dirtyPixels > 0 && dirtyPixels < totalPixels / 3) {
+					for (UINT i = 0; i < numDirty; i++) {
+						if (rects[i].right <= rects[i].left || rects[i].bottom <= rects[i].top)
+							continue;
+						D3D11_BOX box;
+						box.left = (UINT)rects[i].left;
+						box.top = (UINT)rects[i].top;
+						box.right = (UINT)rects[i].right;
+						box.bottom = (UINT)rects[i].bottom;
+						box.front = 0;
+						box.back = 1;
+						d->device->context->CopySubresourceRegion(
+							d->texture->texture, 0, box.left, box.top, 0, tex, 0, &box);
+					}
+					return;
+				}
+			}
+		}
 	}
+
+	d->device->context->CopyResource(d->texture->texture, tex);
 }
 
 EXPORT bool gs_duplicator_update_frame(gs_duplicator_t *d)
@@ -282,6 +329,13 @@ EXPORT bool gs_duplicator_update_frame(gs_duplicator_t *d)
 		return false;
 	}
 
+	/* Skip full-screen CopyResource on cursor-only frames (desktop pixels unchanged) */
+	if (d->texture && info.LastPresentTime.QuadPart == 0) {
+		d->duplicator->ReleaseFrame();
+		d->updated = true;
+		return true;
+	}
+
 	hr = res->QueryInterface(__uuidof(ID3D11Texture2D), (void **)tex.Assign());
 	if (FAILED(hr)) {
 		blog(LOG_ERROR,
@@ -292,7 +346,7 @@ EXPORT bool gs_duplicator_update_frame(gs_duplicator_t *d)
 		return true;
 	}
 
-	copy_texture(d, tex);
+	copy_texture(d, tex, info);
 	d->duplicator->ReleaseFrame();
 	d->updated = true;
 	return true;

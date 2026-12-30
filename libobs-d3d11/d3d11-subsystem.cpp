@@ -944,6 +944,8 @@ void gs_device::ResetBoundState()
 	memset(boundSRVs, 0, sizeof(boundSRVs));
 	memset(boundSRVResources, 0, sizeof(boundSRVResources));
 	memset(boundSamplers, 0, sizeof(boundSamplers));
+	memset(boundVertexBuffers, 0, sizeof(boundVertexBuffers));
+	memset(boundVertexStrides, 0, sizeof(boundVertexStrides));
 	pixelShaderSamplersDirty = false;
 	viewportValid = false;
 	scissorRectValid = false;
@@ -1960,8 +1962,21 @@ void gs_device::LoadVertexBufferData()
 	}
 
 	if (numBuffers > 0) {
-		std::fill_n(offsets, numBuffers, 0);
-		context->IASetVertexBuffers(0, numBuffers, buffers, strides, offsets);
+		bool vbChanged = false;
+		for (UINT i = 0; i < numBuffers; i++) {
+			if (boundVertexBuffers[i] != buffers[i] || boundVertexStrides[i] != strides[i]) {
+				vbChanged = true;
+				break;
+			}
+		}
+		if (vbChanged) {
+			std::fill_n(offsets, numBuffers, 0);
+			context->IASetVertexBuffers(0, numBuffers, buffers, strides, offsets);
+			for (UINT i = 0; i < numBuffers; i++) {
+				boundVertexBuffers[i] = buffers[i];
+				boundVertexStrides[i] = strides[i];
+			}
+		}
 	}
 
 	lastVertexBuffer = curVertexBuffer;
@@ -2534,8 +2549,35 @@ bool device_is_present_ready(gs_device_t *device)
 	bool ready = curSwapChain != nullptr;
 	if (ready) {
 		HWND root = curSwapChain->hwnd ? GetAncestor(curSwapChain->hwnd, GA_ROOT) : NULL;
-		if (root && IsIconic(root))
-			return false;
+		if (root) {
+			if (!IsWindowVisible(root) || IsIconic(root))
+				return false;
+
+			/* Detect full occlusion behind borderless/FSO games (Flip-Discard rarely reports DXGI_STATUS_OCCLUDED) */
+			const uint64_t now = os_gettime_ns();
+			if (!curSwapChain->lastOcclusionCheckNs ||
+			    (now - curSwapChain->lastOcclusionCheckNs) >= 100000000ULL) {
+				curSwapChain->lastOcclusionCheckNs = now;
+				bool covered = false;
+				HWND fg = GetForegroundWindow();
+				if (fg && fg != root && !IsChild(root, fg) && IsWindowVisible(fg) && !IsIconic(fg)) {
+					LONG_PTR fgEx = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+					LONG_PTR rootEx = GetWindowLongPtrW(root, GWL_EXSTYLE);
+					if (!(fgEx & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) &&
+					    (!(rootEx & WS_EX_TOPMOST) || (fgEx & WS_EX_TOPMOST))) {
+						RECT fgRc, rootRc;
+						if (GetWindowRect(fg, &fgRc) && GetWindowRect(root, &rootRc) &&
+						    fgRc.left <= rootRc.left && fgRc.top <= rootRc.top &&
+						    fgRc.right >= rootRc.right && fgRc.bottom >= rootRc.bottom) {
+							covered = true;
+						}
+					}
+				}
+				curSwapChain->cachedWindowOccluded = covered;
+			}
+			if (curSwapChain->cachedWindowOccluded)
+				return false;
+		}
 
 		if (curSwapChain->occluded) {
 			HRESULT hr = curSwapChain->swap->Present(0, DXGI_PRESENT_TEST);
@@ -3115,6 +3157,25 @@ void gs_vertexbuffer_destroy(gs_vertbuffer_t *vertbuffer)
 		}
 		if (device->lastVertexBuffer == vertbuffer) {
 			device->lastVertexBuffer = nullptr;
+		}
+		for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
+			ID3D11Buffer *b = device->boundVertexBuffers[i];
+			if (!b)
+				continue;
+			bool match = (b == vertbuffer->vertexBuffer.Get() || b == vertbuffer->normalBuffer.Get() ||
+				      b == vertbuffer->colorBuffer.Get() || b == vertbuffer->tangentBuffer.Get());
+			if (!match) {
+				for (const auto &uv : vertbuffer->uvBuffers) {
+					if (b == uv.Get()) {
+						match = true;
+						break;
+					}
+				}
+			}
+			if (match) {
+				device->boundVertexBuffers[i] = nullptr;
+				device->boundVertexStrides[i] = 0;
+			}
 		}
 	}
 

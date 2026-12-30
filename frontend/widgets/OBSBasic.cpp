@@ -1275,6 +1275,7 @@ void OBSBasic::OnFirstLoad()
 {
 	OnEvent(OBS_FRONTEND_EVENT_FINISHED_LOADING);
 
+#if 0 // OBS Lite: skip What's New network fetch and CEF initialization on startup
 #ifdef WHATSNEW_ENABLED
 	/* Attempt to load init screen if available */
 	if (cef) {
@@ -1284,6 +1285,7 @@ void OBSBasic::OnFirstLoad()
 		introCheckThread.reset(wnit);
 		introCheckThread->start();
 	}
+#endif
 #endif
 
 	Auth::Load();
@@ -1737,12 +1739,20 @@ void OBSBasic::SetEsportMode(bool enabled)
 		}
 		VolumeMeter::setGlobalPaused(true);
 		if (cpuUsageTimer) {
-			cpuUsageTimer->start(5000);
+			if (isVisible() && !isMinimized()) {
+				cpuUsageTimer->start(5000);
+			} else {
+				cpuUsageTimer->setInterval(5000);
+			}
 		}
 	} else {
 		VolumeMeter::setGlobalPaused(false);
 		if (cpuUsageTimer) {
-			cpuUsageTimer->start(3000);
+			if (isVisible() && !isMinimized()) {
+				cpuUsageTimer->start(3000);
+			} else {
+				cpuUsageTimer->setInterval(3000);
+			}
 		}
 		if (esportPrevPreviewEnabled && !previewEnabled) {
 			previewEnabled = true;
@@ -1804,6 +1814,10 @@ void OBSBasic::InitEsportMenu()
 		if (priv) {
 			obs_data_set_bool(priv, "BrowserEsportCap30FPS", browserCap30);
 		}
+		calldata_t cd = {};
+		calldata_set_bool(&cd, "enabled", browserCap30);
+		proc_handler_call(obs_get_proc_handler(), "obs_browser_set_cap30", &cd);
+		calldata_free(&cd);
 	}
 
 	QMenu *esportMenu = ui->menubar->addMenu(QTStr("Basic.Esport.Menu"));
@@ -1846,6 +1860,10 @@ void OBSBasic::InitEsportMenu()
 		if (priv) {
 			obs_data_set_bool(priv, "BrowserEsportCap30FPS", checked);
 		}
+		calldata_t cd = {};
+		calldata_set_bool(&cd, "enabled", checked);
+		proc_handler_call(obs_get_proc_handler(), "obs_browser_set_cap30", &cd);
+		calldata_free(&cd);
 	});
 
 	QAction *minimalPluginsAct = esportMenu->addAction(QTStr("Basic.Esport.MinimalPlugins"));
@@ -1977,7 +1995,8 @@ void OBSBasic::saveAll()
 	config_set_int(App()->GetAppConfig(), "General", "LastVersion", LIBOBS_API_VER);
 	config_save_safe(App()->GetAppConfig(), "tmp", nullptr);
 
-	config_set_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled", previewEnabled);
+	config_set_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled",
+			esportMode ? esportPrevPreviewEnabled : previewEnabled);
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "AlwaysOnTop", ui->actionAlwaysOnTop->isChecked());
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "SceneDuplicationMode", sceneDuplicationMode);
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "SwapScenesMode", swapScenesMode);

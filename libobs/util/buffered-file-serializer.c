@@ -17,6 +17,10 @@
 #include "buffered-file-serializer.h"
 
 #include <inttypes.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #include "platform.h"
 #include "threading.h"
@@ -38,6 +42,7 @@ struct io_buffer {
 	bool active;
 	bool shutdown_requested;
 	bool output_error;
+	bool event_signaled;
 	os_event_t *buffer_space_available_event;
 	os_event_t *new_data_available_event;
 	pthread_t io_thread;
@@ -59,6 +64,9 @@ static void *io_thread(void *opaque)
 {
 	struct file_output_data *out = opaque;
 	os_set_thread_name("buffered writer i/o thread");
+#ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 
 	// Chunk collects the writes into a larger batch
 	size_t chunk_used = 0;
@@ -150,7 +158,8 @@ static void *io_thread(void *opaque)
 			// Try to avoid lots of small writes unless this was the final
 			// data left in the buffer. The buffer might be entirely empty
 			// if we were woken up to exit.
-			if (!force_flush_chunk && (!chunk_used || (chunk_used < 65536 && !shutting_down))) {
+			if (!force_flush_chunk && (!chunk_used || (chunk_used < 262144 && !shutting_down))) {
+				out->io.event_signaled = false;
 				os_event_reset(out->io.new_data_available_event);
 				pthread_mutex_unlock(&out->io.data_mutex);
 				break;
@@ -300,8 +309,11 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 			next_chunk_size = min(remaining, out->io.chunk_size);
 		}
 
-		// Tell the I/O thread that there's new data to be written
-		os_event_signal(out->io.new_data_available_event);
+		// Tell the I/O thread that there's new data to be written (coalesced to avoid per-packet SetEvent)
+		if (!out->io.event_signaled) {
+			out->io.event_signaled = true;
+			os_event_signal(out->io.new_data_available_event);
+		}
 
 		pthread_mutex_unlock(&out->io.data_mutex);
 	}
@@ -338,6 +350,8 @@ bool buffered_file_serializer_init(struct serializer *s, const char *path, size_
 		bfree(out);
 		return false;
 	}
+	/* Disable redundant 4 KB CRT double-buffering beneath our 1 MiB chunk writer */
+	setvbuf(out->io.output_file, NULL, _IONBF, 0);
 
 	out->io.buffer_size = max_bufsize ? max_bufsize : DEFAULT_BUF_SIZE;
 	out->io.chunk_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;

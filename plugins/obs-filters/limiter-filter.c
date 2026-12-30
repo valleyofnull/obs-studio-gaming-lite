@@ -50,6 +50,7 @@ struct limiter_data {
 	size_t envelope_buf_len;
 
 	float threshold;
+	float threshold_lin;
 	float attack_gain;
 	float release_gain;
 	float output_gain;
@@ -91,6 +92,7 @@ static void limiter_update(void *data, obs_data_t *s)
 	const float output_gain_db = 0;
 
 	cd->threshold = (float)obs_data_get_double(s, S_FILTER_THRESHOLD);
+	cd->threshold_lin = db_to_mul(cd->threshold);
 
 	cd->attack_gain = gain_coefficient(sample_rate, attack_time_ms / MS_IN_S_F);
 	cd->release_gain = gain_coefficient(sample_rate, release_time_ms / MS_IN_S_F);
@@ -121,7 +123,7 @@ static void limiter_destroy(void *data)
 	bfree(cd);
 }
 
-static void analyze_envelope(struct limiter_data *cd, float **samples, const uint32_t num_samples)
+static float analyze_envelope(struct limiter_data *cd, float **samples, const uint32_t num_samples)
 {
 	if (cd->envelope_buf_len < num_samples) {
 		resize_env_buffer(cd, num_samples);
@@ -129,37 +131,73 @@ static void analyze_envelope(struct limiter_data *cd, float **samples, const uin
 
 	const float attack_gain = cd->attack_gain;
 	const float release_gain = cd->release_gain;
+	float *envelope_buf = cd->envelope_buf;
+	bool first_chan = true;
+	float max_env = 0.0f;
 
-	memset(cd->envelope_buf, 0, num_samples * sizeof(cd->envelope_buf[0]));
 	for (size_t chan = 0; chan < cd->num_channels; ++chan) {
 		if (!samples[chan])
 			continue;
 
-		float *envelope_buf = cd->envelope_buf;
+		const float *chan_samples = samples[chan];
 		float env = cd->envelope;
-		for (uint32_t i = 0; i < num_samples; ++i) {
-			const float env_in = fabsf(samples[chan][i]);
-			if (env < env_in) {
-				env = env_in + attack_gain * (env - env_in);
-			} else {
-				env = env_in + release_gain * (env - env_in);
+		if (first_chan) {
+			for (uint32_t i = 0; i < num_samples; ++i) {
+				const float env_in = fabsf(chan_samples[i]);
+				if (env < env_in) {
+					env = env_in + attack_gain * (env - env_in);
+				} else {
+					env = env_in + release_gain * (env - env_in);
+					if (env < 1e-12f)
+						env = 0.0f;
+				}
+				envelope_buf[i] = env;
+				if (env > max_env)
+					max_env = env;
 			}
-			envelope_buf[i] = fmaxf(envelope_buf[i], env);
+			first_chan = false;
+		} else {
+			for (uint32_t i = 0; i < num_samples; ++i) {
+				const float env_in = fabsf(chan_samples[i]);
+				if (env < env_in) {
+					env = env_in + attack_gain * (env - env_in);
+				} else {
+					env = env_in + release_gain * (env - env_in);
+					if (env < 1e-12f)
+						env = 0.0f;
+				}
+				const float merged = fmaxf(envelope_buf[i], env);
+				envelope_buf[i] = merged;
+				if (merged > max_env)
+					max_env = merged;
+			}
 		}
 	}
-	cd->envelope = cd->envelope_buf[num_samples - 1];
+
+	if (first_chan) {
+		memset(envelope_buf, 0, num_samples * sizeof(envelope_buf[0]));
+		cd->envelope = 0.0f;
+	} else {
+		cd->envelope = envelope_buf[num_samples - 1];
+	}
+	return max_env;
 }
 
 static inline void process_compression(const struct limiter_data *cd, float **samples, uint32_t num_samples)
 {
-	for (size_t i = 0; i < num_samples; ++i) {
-		const float env_db = mul_to_db(cd->envelope_buf[i]);
-		float gain = cd->slope * (cd->threshold - env_db);
-		gain = db_to_mul(fminf(0, gain));
+	/* Exact identity for limiter (slope = 1.0, output_gain = 1.0):
+	 * db_to_mul(threshold_db - mul_to_db(env)) == threshold_lin / env (zero log10f/powf). */
+	const float threshold_lin = cd->threshold_lin;
+	const float *envelope_buf = cd->envelope_buf;
+	const size_t num_channels = cd->num_channels;
 
-		for (size_t c = 0; c < cd->num_channels; ++c) {
-			if (samples[c]) {
-				samples[c][i] *= gain * cd->output_gain;
+	for (uint32_t i = 0; i < num_samples; ++i) {
+		const float env = envelope_buf[i];
+		if (env > threshold_lin) {
+			const float gain = threshold_lin / env;
+			for (size_t c = 0; c < num_channels; ++c) {
+				if (samples[c])
+					samples[c][i] *= gain;
 			}
 		}
 	}
@@ -173,9 +211,16 @@ static struct obs_audio_data *limiter_filter_audio(void *data, struct obs_audio_
 	if (num_samples == 0)
 		return audio;
 
+	obs_source_t *parent = obs_filter_get_parent(cd->context);
+	if (parent && obs_source_muted(parent)) {
+		cd->envelope = 0.0f;
+		return audio;
+	}
+
 	float **samples = (float **)audio->data;
-	analyze_envelope(cd, samples, num_samples);
-	process_compression(cd, samples, num_samples);
+	float max_env = analyze_envelope(cd, samples, num_samples);
+	if (max_env > cd->threshold_lin)
+		process_compression(cd, samples, num_samples);
 	return audio;
 }
 

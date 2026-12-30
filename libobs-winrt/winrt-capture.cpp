@@ -127,6 +127,10 @@ struct winrt_capture {
 	bool texture_written;
 	std::mutex frame_mutex;
 	winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_frame{nullptr};
+	D3D11_BOX pending_client_box{};
+	uint32_t pending_box_width = 0;
+	uint32_t pending_box_height = 0;
+	bool pending_client_box_valid = false;
 	winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame active_frame{nullptr};
 	std::unordered_map<ID3D11Texture2D *, gs_texture_t *> wrapped_textures;
 	gs_texture_t *active_wrapped = nullptr;
@@ -177,17 +181,17 @@ struct winrt_capture {
 		}
 
 		const winrt::Windows::Graphics::SizeInt32 content_size = frame.ContentSize();
+		D3D11_BOX arrived_box{};
+		bool arrived_box_valid = false;
 		if (content_size.Width > 0 && content_size.Height > 0) {
 			if (!client_area) {
 				texture_width = static_cast<uint32_t>(content_size.Width);
 				texture_height = static_cast<uint32_t>(content_size.Height);
-			} else {
-				D3D11_BOX box;
-				if (get_client_box(window, static_cast<uint32_t>(content_size.Width),
-						   static_cast<uint32_t>(content_size.Height), &box)) {
-					texture_width = box.right - box.left;
-					texture_height = box.bottom - box.top;
-				}
+			} else if (get_client_box(window, static_cast<uint32_t>(content_size.Width),
+						  static_cast<uint32_t>(content_size.Height), &arrived_box)) {
+				texture_width = arrived_box.right - arrived_box.left;
+				texture_height = arrived_box.bottom - arrived_box.top;
+				arrived_box_valid = true;
 			}
 		}
 
@@ -196,6 +200,10 @@ struct winrt_capture {
 			std::lock_guard<std::mutex> lock(frame_mutex);
 			old_frame = std::move(pending_frame);
 			pending_frame = std::move(frame);
+			pending_client_box = arrived_box;
+			pending_box_width = content_size.Width > 0 ? static_cast<uint32_t>(content_size.Width) : 0;
+			pending_box_height = content_size.Height > 0 ? static_cast<uint32_t>(content_size.Height) : 0;
+			pending_client_box_valid = arrived_box_valid;
 		}
 		if (old_frame) {
 			old_frame.Close();
@@ -223,9 +231,17 @@ struct winrt_capture {
 	void consume_pending_frame()
 	{
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
+		D3D11_BOX cached_box{};
+		uint32_t cached_box_w = 0;
+		uint32_t cached_box_h = 0;
+		bool cached_box_valid = false;
 		{
 			std::lock_guard<std::mutex> lock(frame_mutex);
 			frame = std::move(pending_frame);
+			cached_box = pending_client_box;
+			cached_box_w = pending_box_width;
+			cached_box_h = pending_box_height;
+			cached_box_valid = pending_client_box_valid;
 		}
 		if (!frame) {
 			return;
@@ -242,7 +258,25 @@ struct winrt_capture {
 			frame_surface->GetDesc(&desc);
 
 			if (desc.Format == get_pixel_format(window, monitor, force_sdr)) {
-				const bool can_zero_copy = !client_area &&
+				bool has_client_box = false;
+				if (client_area) {
+					if (cached_box_valid && cached_box_w == desc.Width &&
+					    cached_box_h == desc.Height) {
+						client_box = cached_box;
+						has_client_box = true;
+					} else {
+						has_client_box =
+							get_client_box(window, desc.Width, desc.Height, &client_box);
+					}
+				}
+
+				/* Allow true zero-copy SRV wrapping for borderless/frameless windows even when
+				 * client_area is checked (default in OBS) whenever client_box covers the full surface. */
+				const bool full_surface_client =
+					!client_area ||
+					(has_client_box && client_box.left == 0 && client_box.top == 0 &&
+					 client_box.right == desc.Width && client_box.bottom == desc.Height);
+				const bool can_zero_copy = full_surface_client &&
 							   (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
 							   (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
 							    desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -292,8 +326,7 @@ struct winrt_capture {
 						clear_wrapped_textures();
 					}
 
-					if (!client_area ||
-					    get_client_box(window, desc.Width, desc.Height, &client_box)) {
+					if (!client_area || has_client_box) {
 						if (client_area) {
 							texture_width = client_box.right - client_box.left;
 							texture_height = client_box.bottom - client_box.top;
@@ -337,12 +370,11 @@ struct winrt_capture {
 				if (frame_content_size.Width != last_size.Width ||
 				    frame_content_size.Height != last_size.Height) {
 					format = desc.Format;
-					const int32_t pool_buffers = client_area ? 2 : 3;
 					frame_pool.Recreate(
 						device,
 						static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(
 							format),
-						pool_buffers, frame_content_size);
+						3, frame_content_size);
 
 					last_size = frame_content_size;
 				}
@@ -490,8 +522,8 @@ static void winrt_capture_device_loss_rebuild(void *device_void, void *data)
 		inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 	const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool =
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
-			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(capture->format),
-			capture->client_area ? 2 : 3, capture->last_size);
+			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(capture->format), 3,
+			capture->last_size);
 	const winrt::Windows::Graphics::Capture::GraphicsCaptureSession session = frame_pool.CreateCaptureSession(item);
 
 #ifdef WINRT_MIN_UPDATE_INTERVAL
@@ -570,8 +602,7 @@ try {
 	const DXGI_FORMAT format = get_pixel_format(window, monitor, force_sdr);
 	const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool =
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
-			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(format),
-			client_area ? 2 : 3, size);
+			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(format), 3, size);
 	const winrt::Windows::Graphics::Capture::GraphicsCaptureSession session = frame_pool.CreateCaptureSession(item);
 
 #ifdef WINRT_MIN_UPDATE_INTERVAL

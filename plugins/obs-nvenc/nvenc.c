@@ -918,6 +918,11 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->codec = codec;
 	enc->first_packet = true;
 	enc->non_texture = !texture;
+	if (texture) {
+		enc->surface_format = obs_encoder_video_tex_active(encoder, VIDEO_FORMAT_P010)
+					      ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+					      : NV_ENC_BUFFER_FORMAT_NV12;
+	}
 
 	nvenc_properties_read(&enc->props, settings);
 
@@ -1400,13 +1405,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 #endif
 	params.frameIdx = (uint32_t)pts;
 
-	if (enc->non_texture) {
-		params.bufferFmt = enc->surface_format;
-	} else {
-		params.bufferFmt = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010)
-					   ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-					   : NV_ENC_BUFFER_FORMAT_NV12;
-	}
+	/* Use cached surface_format instead of calling obs_encoder_video_tex_active()
+	 * on every frame (which contended on obs->video.mixes_mutex against obs_graphics_thread). */
+	params.bufferFmt = enc->surface_format;
 
 #ifdef NVENC_13_0_OR_LATER
 	if (enc->cll) {
