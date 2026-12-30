@@ -1,4 +1,4 @@
-# OBS Lite (`33.1.0`)
+# OBS Lite 33.1.0
 
 [![Release](https://img.shields.io/github/v/release/valleyofnull/obs-studio-gaming-lite?label=Release&color=2ecc71)](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest)
 [![Upstream Base](https://img.shields.io/badge/OBS%20Studio-33.1.0%20Stable-302E31?logo=obsstudio&logoColor=white)](https://github.com/obsproject/obs-studio/releases/tag/33.1.0)
@@ -6,100 +6,87 @@
 [![GPUs](https://img.shields.io/badge/GPU-NVIDIA%20%7C%20AMD%20%7C%20Intel%20Arc-informational)](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest)
 [![License](https://img.shields.io/badge/License-GPLv2-blue.svg)](COPYING)
 
-**OBS Lite** is a lightweight, hardware-agnostic fork of **OBS Studio `33.1.0`** built for single-PC gaming and streaming across **NVIDIA NVENC**, **AMD Radeon AMF**, and **Intel Arc / QuickSync**.
+OBS Lite is a Windows fork of OBS Studio 33.1.0 trimmed down for single-PC gaming and streaming on NVIDIA, AMD Radeon, and Intel Arc GPUs.
 
-It cuts OBS's GPU, VRAM, CPU, and RAM overhead roughly in half while keeping **100% of stock visual quality**, full **anti-cheat compatibility**, native **VST3 & ASIO**, a zero-stutter **Replay Buffer**, and an opt-in **Lightweight Encoding** mode for **Twitch Enhanced Broadcasting**.
+The goal is simple: cut OBS's GPU, VRAM, CPU, and RAM usage roughly in half without lowering stream or recording quality, while keeping anti-cheat compatibility, native VST3 and ASIO, a stutter-free Replay Buffer, and an opt-in lightweight mode for Twitch Enhanced Broadcasting.
 
----
+## Downloads
 
-## Downloads (Windows 10/11 64-bit Portable)
+Portable Windows 10/11 64-bit builds are on the [Releases page](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest):
 
-Download the latest portable build from the **[Releases page](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest)**:
-
-| Edition | CPU Requirement | Recommended For | Download |
+| Build | CPU requirement | Notes | Download |
 | :--- | :--- | :--- | :---: |
-| **OBS Lite `33.1.0` (AVX2)** | Intel Haswell (2013+) / AMD Zen+ | **Most PCs (Recommended)** - native `/arch:AVX2` + FMA SIMD audio & GPU readback | [Download AVX2 ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-AVX2.zip) |
-| **OBS Lite `33.1.0` (Universal SSE2)** | Any 64-bit x64 CPU | Older CPUs without AVX2 (100% of optimizations, zero AVX2 flag) | [Download Universal ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-Universal-SSE2.zip) |
+| OBS Lite 33.1.0 (AVX2) | Intel Haswell (2013+) / AMD Zen+ | Recommended for most PCs. Built with `/arch:AVX2` + FMA for SIMD audio mixing and faster GPU readback. | [Download AVX2 ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-AVX2.zip) |
+| OBS Lite 33.1.0 (Universal SSE2) | Any 64-bit x64 CPU | Same optimizations as the AVX2 build, compiled without `/arch:AVX2` for older CPUs. | [Download Universal ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-Universal-SSE2.zip) |
 
-### Quick Start
-1. Extract the `.zip` anywhere on your PC.
-2. Run `bin\64bit\obs64.exe` (your existing OBS profiles and scenes are preserved automatically).
-3. *(Tip for ~1s cold startup)* Add the extracted OBS Lite folder to **Windows Security -> Virus & threat protection -> Exclusions** so Microsoft Defender does not re-scan the unsigned `libcef.dll` (~230 MB) on cold launches.
-4. Click **`Light: ON`** in the bottom status bar (or bind a hotkey) whenever you jump into a game.
+### Setup
 
----
+1. Extract the zip anywhere on your PC.
+2. Run `bin\64bit\obs64.exe`. Your existing OBS profiles and scene collections carry over automatically.
+3. Optional, for ~1s cold startups: add the extracted folder to Windows Security -> Virus & threat protection -> Exclusions. Because these builds are unsigned, Microsoft Defender scans the ~230 MB `libcef.dll` on cold launches otherwise.
+4. Hit `Light: ON` in the bottom status bar (or bind a hotkey) when you go in game.
 
-## Performance Gains (Identical Visual Quality)
+## Performance
 
-Measured against stock **OBS Studio `33.1.0`** at identical output quality (same resolution, bitrate, AQ, and Bicubic/Lanczos filtering):
+Compared against stock OBS Studio 33.1.0 at the same resolution, bitrate, AQ setting, and Bicubic/Lanczos filtering:
 
-| Resource (OBS Footprint) | 1-Track Stream / Record | Heavy Setup (Enhanced Broadcasting 4-5 Tracks + Browser + VST3 + AI Cam) |
+| OBS resource footprint | 1-track stream or record | Heavy setup (Enhanced Broadcasting 4-5 tracks + Browser + VST3 + AI Cam) |
 | :--- | :---: | :---: |
-| **OBS Frame Rendering Speed** | **+35% to +55% faster** | **+50% to +65% faster** *(up to **+85%** with NVIDIA AI Cam)* |
-| **GPU 3D (OBS Render Engine)** | **-35% to -55%** | **-45% to -65%** |
-| **VRAM (OBS Allocation)** | **-35% to -50%** | **-50% to -70%** |
-| **CPU Usage (OBS Process)** | **-35% to -55%** | **-50% to -70%** |
-| **RAM Usage (OBS Process)** | **-30% to -50%** | **-50% to -75%** *(up to **-600 MB** with `--no-browser`)* |
-| **NVENC Pipeline Latency** | **-50% to -60%** | **-50% to -60%** |
-| **Replay Buffer Save Time** | **-60% to -85%** *(0 in-game stutter)* | **-70% to -90%** *(0 in-game stutter)* |
-| **Warm Startup Time** | **-50% to -75%** | **-60% to -80%** *(~0.6-1.2s measured)* |
+| Frame rendering speed | +35% to +55% faster | +50% to +65% faster (up to +85% with NVIDIA AI Cam) |
+| GPU 3D (render engine) | -35% to -55% | -45% to -65% |
+| VRAM allocation | -35% to -50% | -50% to -70% |
+| CPU usage | -35% to -55% | -50% to -70% |
+| RAM usage | -30% to -50% | -50% to -75% (up to -600 MB with `--no-browser`) |
+| NVENC pipeline latency | -50% to -60% | -50% to -60% |
+| Replay Buffer save time | -60% to -85% (0 in-game stutter) | -70% to -90% (0 in-game stutter) |
+| Warm startup time | -50% to -75% | -60% to -80% (~0.6-1.2s measured) |
 
-- **Single-PC Gaming FPS Overhead:**
-  - **1-Track Stream / Record:** drops from **~6-12%** FPS loss on stock OBS down to **~1.5-3%** (tighter 1% / 0.1% lows).
-  - **Twitch Enhanced Broadcasting (4-5 Tracks) + Overlays + VST3:** drops from **~10-18%** down to **~3-6%**.
+In real single-PC gaming, FPS loss on a 1-track stream or recording drops from roughly 6-12% on stock OBS to around 1.5-3%, with steadier 1% and 0.1% lows. On a 4-5 track Twitch Enhanced Broadcasting setup with browser overlays and VST3 plugins, FPS loss drops from roughly 10-18% to 3-6%.
 
----
+## What changed
 
-## Key Features & Engine Optimizations
+### Interface and controls
 
-### User-Facing Controls
-- **`Light` Menu & 1-Click `Light: ON / OFF` Mode (43 Languages):** disables GPU preview rendering (`0` preview frames, zero multi-monitor DWM contention), pauses VU-meter repaints (`0%` UI/CPU overhead), slows stats polling, and adds bindable hotkeys.
-- **Independent Preview FPS Cap:** `Unlimited` / `30 FPS` / `15 FPS` / `10 FPS` with zero effect on stream or recording FPS.
-- **Twitch Enhanced Broadcasting Lightweight Mode** (*Settings -> Stream*, opt-in / OFF by default): works on **NVIDIA NVENC**, **AMD AMF**, and **Intel Arc / QSV** with 4 granular controls (*Main Track Preset*, *Main Track Multipass*, *Secondary Tracks <= 720p*, *CUDA / Look-ahead / AQ*) and automatic two-stage fallback to platform defaults.
-- **NVIDIA AI Camera Controls:** *AI Processing Resolution* (`Native / 720p / 540p / 360p / 288p`), *Max AI Update Rate* (`30/20/15 FPS`), *Unload AI When Idle* (reclaims 350-650 MB VRAM), and *Async Double-Buffer*.
-- **Native VST3 & ASIO (`33.1.0`):** warm-boot cache without spawning `obs-vst3-scanner.exe`, lazy plugin GUI creation, and automatic silence/mute DSP bypass (**0% CPU** after 500 ms).
-- **Official Updater Permanently Removed:** official OBS updates can never overwrite your OBS Lite installation.
+- `Light` menu and `Light: ON / OFF` status-bar toggle (translated into 43 languages, with hotkeys). Turning it on stops GPU preview rendering (0 preview frames, no multi-monitor DWM contention), pauses VU-meter repaints, and slows stats polling while OBS stays open.
+- Independent preview FPS cap (`Unlimited`, `30 FPS`, `15 FPS`, `10 FPS`) that does not touch stream or recording FPS.
+- Opt-in Lightweight Encoding for Twitch Enhanced Broadcasting under Settings -> Stream (off by default). Supports NVIDIA NVENC, AMD AMF, and Intel Arc/QSV with controls for main track preset, main track multipass, secondary tracks (720p and below), and CUDA/compute features (Look-ahead/AQ). If stream startup fails with overrides, OBS falls back to the platform's exact settings and retries.
+- Extra controls for NVIDIA Video FX camera filters (AI processing resolution from Native down to 288p, max AI FPS cap, idle VRAM unload after 15/30/60s, async double-buffer) and native VST3 filters (automatic 0% CPU DSP bypass after 500 ms of mute or silence).
+- Official OBS updater and file-integrity repair are removed so upstream updates cannot overwrite OBS Lite.
 
-### Graphics, Encoders, Replay Buffer & System
-- **Direct3D 11 & Zero-Copy WGC:** Flip-Model `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` + `SetMaximumFrameLatency(1)` + `DiscardView()`, true zero-copy Windows Graphics Capture (`0 CopyResource`), single-pass **fused Downscale + NV12** for **Bilinear, Bicubic, and Lanczos**, multitrack **downscale pyramid** (4x-8x less VRAM bandwidth), opaque fullscreen fast-path, D3D11 state cache, and GPU hardware priority (`GPU_PRIORITY_VAL=1`).
-- **NVIDIA NVENC:** shared `ID3D11Device` pool per GPU (`1` device instead of `5` in Enhanced Broadcasting), native Windows async encoding (`enableEncodeAsync = 1`), and halved surface queue without Look-ahead (`6` surfaces / `4` frames delay).
-- **AMD Radeon (AMF):** shared `ID3D11Device` pool per GPU, `SetGPUThreadPriority(1)`, `SetMaximumFrameLatency(1)`, and redundant WDDM `Flush()` removed.
-- **Intel Arc & QuickSync (QSV):** `OpenSharedResource` handle cache (60-300 kernel syscalls/s eliminated), lazy CPU staging surfaces (-50% QSV memory), per-encoder mutex for true parallel multitrack encoding, eliminated 100% CPU busy-spin in `simple_lock()`, and native ATL-free build.
-- **Zero-Stutter Replay Buffer:** `O(N)` snapshot on the live encoder thread (< 0.3 ms) + off-thread `O(N log N)` stable merge sort, 1 MB batched pipe writes (-200x to -500x `WriteFile`), 256 KB `obs-ffmpeg-mux.exe` stdin buffer (-64x `ReadFile`), `THREAD_PRIORITY_BELOW_NORMAL` save thread, pre-reserved ring buffer, and upstream purge/double-free bug fixes.
-- **Hardware Media Decode (D3D11VA / NVDEC / VCN / QSV):** adapter-matched D3D11VA context, persistent staging texture, reused HDR-safe `sw_frame`, and AVX2 `MOVNTDQA` streaming readback (3x-6x faster for stingers and animated overlays).
-- **Memory, Browser (CEF 150) & Windows 11:** zero RAM backups on `GS_DYNAMIC` textures, idle VRAM eviction (transitions, stingers, `gpu-delay`, streaming GIFs > 16 MB), lazy CEF init + 1 FPS hidden throttle + partial `dirty_rects` uploads, **Windows 11 EcoQoS fix (`#12982`)** on `obs64.exe` and `obs-browser-page.exe`, **MMCSS `"Playback"`** on `obs_graphics_thread`, high-resolution waitable timers, AVX2 8-wide audio pipeline, and **33 unmerged upstream OBS fixes**.
+### Engine, encoders, and Replay Buffer
 
----
+- Direct3D 11 and WGC capture: enables Flip-Model `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, tightens `SetMaximumFrameLatency(1)`, calls `DiscardView()` before clears, wraps WGC surfaces directly as D3D11 SRVs with zero `CopyResource` calls, fuses Bilinear, Bicubic, and Lanczos downscaling directly into the NV12 luma pass, uses a multitrack downscale pyramid (4x-8x less VRAM bandwidth), skips clears behind opaque fullscreen captures, caches D3D11 pipeline state, and sets `GPU_PRIORITY_VAL=1`.
+- NVIDIA NVENC: shares one multithreaded `ID3D11Device` per GPU across all tracks (1 device instead of 5 in Enhanced Broadcasting), enables native Windows async encoding (`enableEncodeAsync = 1`), and halves the surface queue without Look-ahead (6 surfaces / 4 frames delay).
+- AMD Radeon (AMF): shares one `ID3D11Device` per GPU, sets `SetGPUThreadPriority(1)` and `SetMaximumFrameLatency(1)`, and drops the redundant WDDM `Flush()` in `amf_encode_tex()`.
+- Intel Arc and QuickSync (QSV): caches `OpenSharedResource` handles (removing 60-300 kernel syscalls/s), allocates CPU staging surfaces lazily (-50% QSV surface memory on the GPU path), uses per-encoder mutexes so multitrack encodes run in parallel, removes the 100% CPU busy-spin in `simple_lock()`, and builds without ATL.
+- Replay Buffer: takes an `O(N)` packet snapshot on the live encoder thread (< 0.3 ms) and sorts off-thread with a stable `O(N log N)` merge sort, batches pipe writes into 1 MB chunks (-200x to -500x `WriteFile` calls) paired with a 256 KB `stdin` buffer in `obs-ffmpeg-mux.exe` (-64x `ReadFile`), runs the save thread at `THREAD_PRIORITY_BELOW_NORMAL`, pre-reserves the ring buffer, and fixes upstream purge and double-free bugs.
+- Hardware media decode (D3D11VA / NVDEC / VCN / QSV): binds decode to OBS's active GPU adapter, reuses a persistent staging texture and HDR-safe `sw_frame`, and reads back GPU memory with AVX2 `MOVNTDQA` (3x-6x faster for stingers and animated overlays).
+- Memory, browser (CEF 150), and Windows 11: drops redundant RAM backups on `GS_DYNAMIC` textures, evicts idle VRAM on transitions, stingers, and `gpu-delay`, streams animated GIFs over 16 MB, initializes CEF lazily with a 1 FPS hidden throttle and partial `dirty_rects` uploads, disables Windows 11 EcoQoS throttling (`#12982`) on both `obs64.exe` and `obs-browser-page.exe`, registers `obs_graphics_thread` with MMCSS `"Playback"`, uses Windows 11 high-resolution waitable timers, mixes audio 8-wide in AVX2, and includes 33 unmerged upstream OBS fixes.
 
-## Anti-Cheat Compatibility & Launch Flags
+## Anti-cheat and launch flags
 
-- **100% Anti-Cheat Safe (Vanguard, FACEIT AC, EAC, BattlEye, CS2 Trusted Mode):** use **Window Capture -> Windows 10/11 (WGC)** with your game in **Borderless Windowed** and Windows 11 *Optimizations for windowed games = ON* (true zero-copy WGC with zero DLL injection).
-- **Optional CLI Flags:**
-  - `--esport-minimal` - skip 13 legacy/studio plugins at startup (`aja`, `decklink`, `vlc-video`, `obs-x264`, `obs-vst`, `obs-websocket`, `obs-webrtc`, `frontend-tools`, `text-freetype2`, `obs-libfdk`, etc.)
-  - `--no-browser` - launch without `obs-browser` / Chromium (-300 to -700 MB RAM)
-  - `--enable-profiler` - re-enable continuous runtime profiler for diagnostics
+For Vanguard, FACEIT AC, EAC, BattlEye, and CS2 Trusted Mode, use Window Capture -> Windows 10/11 (WGC) with the game in Borderless Windowed and Windows 11 "Optimizations for windowed games" enabled. That path uses zero-copy WGC with no DLL injection.
 
----
+Optional launch flags:
+- `--esport-minimal`: skips 13 legacy/studio plugins on startup (`aja`, `decklink`, `vlc-video`, `obs-x264`, `obs-vst`, `obs-websocket`, `obs-webrtc`, `frontend-tools`, `text-freetype2`, `obs-libfdk`, and related modules).
+- `--no-browser`: starts OBS without `obs-browser` / Chromium (-300 to -700 MB RAM).
+- `--enable-profiler`: turns the continuous runtime profiler back on for diagnostics.
 
-## Repository Branches
+## Branches
 
-| Branch | Description |
+| Branch | Contents |
 | :--- | :--- |
-| **`fork/obs-esport-avx2`** *(default)* | **OBS Lite `33.1.0` (AVX2 Edition)** - all optimizations + `/arch:AVX2` |
-| **`fork/obs-esport-phase3`** | **OBS Lite `33.1.0` (Universal SSE2 Edition)** - all optimizations without `/arch:AVX2` |
-| **`fork/obs-esport-vst3`** | **OBS Lite `33.1.0` (Base / SSE2)** - synced with Universal SSE2 optimizations |
-| **`master`** | Upstream OBS Studio reference branch |
-
----
+| `fork/obs-esport-avx2` (default) | OBS Lite 33.1.0 (AVX2 edition, built with `/arch:AVX2`) |
+| `fork/obs-esport-phase3` | OBS Lite 33.1.0 (Universal SSE2 edition, no `/arch:AVX2`) |
+| `fork/obs-esport-vst3` | OBS Lite 33.1.0 (base branch, synced with Universal SSE2) |
+| `master` | Upstream OBS Studio reference branch |
 
 ## Contributors
 
-- **[valleyofnull](https://github.com/valleyofnull)** - Project creator, direction, testing, and maintenance.
-- **Antigravity (Google DeepMind)** - Engine architecture, D3D11/NVENC/AMF/QSV/Replay Buffer/CEF/Windows 11 optimizations, VST3/ASIO integration, code auditing, and release engineering.
-- **[OBS Project & Contributors](https://github.com/obsproject/obs-studio)** - Upstream OBS Studio `33.1.0` foundation.
-
----
+- [valleyofnull](https://github.com/valleyofnull): creator, testing, and maintenance.
+- Antigravity (Google DeepMind): engine optimizations (D3D11, NVENC, AMF, QSV, Replay Buffer, CEF, Windows 11), VST3/ASIO work, code audits, and releases.
+- [OBS Project & Contributors](https://github.com/obsproject/obs-studio): upstream OBS Studio 33.1.0.
 
 ## License
 
-OBS Lite is a fork of [OBS Studio](https://obsproject.com) and is distributed under the **GNU General Public License v2 (or any later version)**. See [COPYING](COPYING) for full license terms.
+OBS Lite is a fork of [OBS Studio](https://obsproject.com), distributed under the GNU General Public License v2 (or any later version). See [COPYING](COPYING).
