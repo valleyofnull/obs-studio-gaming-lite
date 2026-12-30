@@ -1,6 +1,7 @@
 #include "winrt-capture.h"
 
 #include <mutex>
+#include <unordered_map>
 
 #if defined(WDK_NTDDI_VERSION) && (WDK_NTDDI_VERSION >= 0x0A000010)
 #define WINRT_MIN_UPDATE_INTERVAL
@@ -126,6 +127,12 @@ struct winrt_capture {
 	bool texture_written;
 	std::mutex frame_mutex;
 	winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_frame{nullptr};
+	winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame active_frame{nullptr};
+	std::unordered_map<ID3D11Texture2D *, gs_texture_t *> wrapped_textures;
+	gs_texture_t *active_wrapped = nullptr;
+	uint32_t wrapped_width = 0;
+	uint32_t wrapped_height = 0;
+	DXGI_FORMAT wrapped_format = DXGI_FORMAT_UNKNOWN;
 	winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
 	winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
 	ComPtr<ID3D11DeviceContext> context;
@@ -195,6 +202,24 @@ struct winrt_capture {
 		}
 	}
 
+	void clear_wrapped_textures()
+	{
+		active_wrapped = nullptr;
+		for (auto &kv : wrapped_textures) {
+			if (kv.second) {
+				gs_texture_destroy(kv.second);
+			}
+		}
+		wrapped_textures.clear();
+		wrapped_width = 0;
+		wrapped_height = 0;
+		wrapped_format = DXGI_FORMAT_UNKNOWN;
+		if (active_frame) {
+			active_frame.Close();
+			active_frame = nullptr;
+		}
+	}
+
 	void consume_pending_frame()
 	{
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
@@ -206,6 +231,7 @@ struct winrt_capture {
 			return;
 		}
 
+		bool frame_retained = false;
 		try {
 			const winrt::Windows::Graphics::SizeInt32 frame_content_size = frame.ContentSize();
 			winrt::com_ptr<ID3D11Texture2D> frame_surface =
@@ -216,51 +242,107 @@ struct winrt_capture {
 			frame_surface->GetDesc(&desc);
 
 			if (desc.Format == get_pixel_format(window, monitor, force_sdr)) {
-				if (!client_area || get_client_box(window, desc.Width, desc.Height, &client_box)) {
-					if (client_area) {
-						texture_width = client_box.right - client_box.left;
-						texture_height = client_box.bottom - client_box.top;
-					} else {
-						texture_width = desc.Width;
-						texture_height = desc.Height;
+				const bool can_zero_copy = !client_area &&
+							   (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+							   (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+							    desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+				bool used_zero_copy = false;
+				if (can_zero_copy) {
+					if (wrapped_width != desc.Width || wrapped_height != desc.Height ||
+					    wrapped_format != desc.Format || wrapped_textures.size() > 8) {
+						clear_wrapped_textures();
 					}
 
-					if (texture) {
-						if (texture_width != gs_texture_get_width(texture) ||
-						    texture_height != gs_texture_get_height(texture)) {
-							gs_texture_destroy(texture);
-							texture = nullptr;
+					ID3D11Texture2D *raw_surf = frame_surface.get();
+					gs_texture_t *wrapped = nullptr;
+					auto it = wrapped_textures.find(raw_surf);
+					if (it != wrapped_textures.end()) {
+						wrapped = it->second;
+					} else {
+						wrapped = gs_texture_wrap_obj(raw_surf);
+						if (wrapped) {
+							wrapped_textures.emplace(raw_surf, wrapped);
+							wrapped_width = desc.Width;
+							wrapped_height = desc.Height;
+							wrapped_format = desc.Format;
 						}
 					}
 
-					if (!texture) {
-						const gs_color_format color_format =
-							desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? GS_RGBA16F
-												      : GS_BGRA;
-						texture = gs_texture_create(texture_width, texture_height, color_format,
-									    1, NULL, GS_NO_RAM_BACKUP);
+					if (wrapped) {
+						if (texture) {
+							gs_texture_destroy(texture);
+							texture = nullptr;
+						}
+						if (active_frame) {
+							active_frame.Close();
+						}
+						active_frame = std::move(frame);
+						active_wrapped = wrapped;
+						texture_width = desc.Width;
+						texture_height = desc.Height;
+						texture_written = true;
+						frame_retained = true;
+						used_zero_copy = true;
+					}
+				}
+
+				if (!used_zero_copy) {
+					if (active_wrapped || !wrapped_textures.empty()) {
+						clear_wrapped_textures();
 					}
 
-					if (client_area) {
-						context->CopySubresourceRegion(
-							(ID3D11Texture2D *)gs_texture_get_obj(texture), 0, 0, 0, 0,
-							frame_surface.get(), 0, &client_box);
-					} else {
-						context->CopyResource((ID3D11Texture2D *)gs_texture_get_obj(texture),
-								      frame_surface.get());
-					}
+					if (!client_area ||
+					    get_client_box(window, desc.Width, desc.Height, &client_box)) {
+						if (client_area) {
+							texture_width = client_box.right - client_box.left;
+							texture_height = client_box.bottom - client_box.top;
+						} else {
+							texture_width = desc.Width;
+							texture_height = desc.Height;
+						}
 
-					texture_written = true;
+						if (texture) {
+							if (texture_width != gs_texture_get_width(texture) ||
+							    texture_height != gs_texture_get_height(texture)) {
+								gs_texture_destroy(texture);
+								texture = nullptr;
+							}
+						}
+
+						if (!texture) {
+							const gs_color_format color_format =
+								desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+									? GS_RGBA16F
+									: GS_BGRA;
+							texture = gs_texture_create(texture_width, texture_height,
+										    color_format, 1, NULL,
+										    GS_NO_RAM_BACKUP);
+						}
+
+						if (client_area) {
+							context->CopySubresourceRegion(
+								(ID3D11Texture2D *)gs_texture_get_obj(texture), 0, 0, 0,
+								0, frame_surface.get(), 0, &client_box);
+						} else {
+							context->CopyResource(
+								(ID3D11Texture2D *)gs_texture_get_obj(texture),
+								frame_surface.get());
+						}
+
+						texture_written = true;
+					}
 				}
 
 				if (frame_content_size.Width != last_size.Width ||
 				    frame_content_size.Height != last_size.Height) {
 					format = desc.Format;
+					const int32_t pool_buffers = client_area ? 2 : 3;
 					frame_pool.Recreate(
 						device,
 						static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(
 							format),
-						2, frame_content_size);
+						pool_buffers, frame_content_size);
 
 					last_size = frame_content_size;
 				}
@@ -273,7 +355,9 @@ struct winrt_capture {
 		} catch (...) {
 		}
 
-		frame.Close();
+		if (!frame_retained && frame) {
+			frame.Close();
+		}
 	}
 };
 
@@ -285,6 +369,10 @@ static void winrt_capture_device_loss_release(void *data)
 	capture->active = FALSE;
 
 	capture->frame_arrived.revoke();
+	obs_enter_graphics();
+	capture->clear_wrapped_textures();
+	obs_leave_graphics();
+	capture->texture_written = false;
 
 	{
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame old_frame{nullptr};
@@ -402,8 +490,8 @@ static void winrt_capture_device_loss_rebuild(void *device_void, void *data)
 		inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 	const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool =
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
-			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(capture->format), 2,
-			capture->last_size);
+			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(capture->format),
+			capture->client_area ? 2 : 3, capture->last_size);
 	const winrt::Windows::Graphics::Capture::GraphicsCaptureSession session = frame_pool.CreateCaptureSession(item);
 
 #ifdef WINRT_MIN_UPDATE_INTERVAL
@@ -482,7 +570,8 @@ try {
 	const DXGI_FORMAT format = get_pixel_format(window, monitor, force_sdr);
 	const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool =
 		winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
-			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(format), 2, size);
+			device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(format),
+			client_area ? 2 : 3, size);
 	const winrt::Windows::Graphics::Capture::GraphicsCaptureSession session = frame_pool.CreateCaptureSession(item);
 
 #ifdef WINRT_MIN_UPDATE_INTERVAL
@@ -578,6 +667,7 @@ extern "C" EXPORT void winrt_capture_free(struct winrt_capture *capture)
 
 		obs_enter_graphics();
 		gs_unregister_loss_callbacks(capture);
+		capture->clear_wrapped_textures();
 		gs_texture_destroy(capture->texture);
 		obs_leave_graphics();
 
@@ -660,8 +750,10 @@ extern "C" EXPORT void winrt_capture_render(struct winrt_capture *capture)
 		return;
 	}
 	capture->consume_pending_frame();
-	if (capture->texture_written) {
-		const char *tech_name = "Draw";
+	gs_texture_t *const texture = capture->active_wrapped ? capture->active_wrapped : capture->texture;
+	if (capture->texture_written && texture) {
+		const bool unorm_zero_copy = (gs_texture_get_color_format(texture) == GS_BGRA_UNORM);
+		const char *tech_name = unorm_zero_copy ? "DrawSrgbDecompress" : "Draw";
 		float multiplier = 1.f;
 		const gs_color_space current_space = gs_get_color_space();
 		if (capture->format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -676,7 +768,7 @@ extern "C" EXPORT void winrt_capture_render(struct winrt_capture *capture)
 				multiplier = 80.f / obs_get_video_sdr_white_level();
 			}
 		} else if (current_space == GS_CS_709_SCRGB) {
-			tech_name = "DrawMultiply";
+			tech_name = unorm_zero_copy ? "DrawSrgbDecompressMultiply" : "DrawMultiply";
 			multiplier = obs_get_video_sdr_white_level() / 80.f;
 		}
 
@@ -689,8 +781,11 @@ extern "C" EXPORT void winrt_capture_render(struct winrt_capture *capture)
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
-		gs_texture_t *const texture = capture->texture;
-		gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), texture);
+		if (unorm_zero_copy) {
+			gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), texture);
+		} else {
+			gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), texture);
+		}
 		gs_effect_set_float(gs_effect_get_param_by_name(effect, "multiplier"), multiplier);
 
 		const size_t passes = gs_technique_begin(tech);

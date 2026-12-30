@@ -1234,6 +1234,28 @@ void gs_texture_set_image(gs_texture_t *tex, const uint8_t *data, uint32_t lines
 	gs_texture_unmap(tex);
 }
 
+bool gs_texture_set_subimage(gs_texture_t *tex, const uint8_t *data, uint32_t linesize, uint32_t x, uint32_t y,
+			     uint32_t width, uint32_t height)
+{
+	graphics_t *graphics = thread_graphics;
+	if (!gs_valid_p2("gs_texture_set_subimage", tex, data))
+		return false;
+	if (!width || !height)
+		return true;
+
+#ifdef _WIN32
+	if (graphics->exports.device_texture_set_subimage)
+		return graphics->exports.device_texture_set_subimage(graphics->device, tex, data, linesize, x, y, width,
+								     height);
+#else
+	UNUSED_PARAMETER(graphics);
+	UNUSED_PARAMETER(linesize);
+	UNUSED_PARAMETER(x);
+	UNUSED_PARAMETER(y);
+#endif
+	return false;
+}
+
 void gs_cubetexture_set_image(gs_texture_t *cubetex, uint32_t side, const void *data, uint32_t linesize, bool invert)
 {
 	/* TODO */

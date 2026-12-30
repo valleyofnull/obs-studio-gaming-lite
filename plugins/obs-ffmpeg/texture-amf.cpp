@@ -202,7 +202,6 @@ using buf_t = std::vector<uint8_t>;
  * simultaneous Stream + Recording). */
 struct shared_amf_d3d11 {
 	LUID luid = {0, 0};
-	bool has_luid = false;
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
 	std::mutex ctx_lock;
@@ -441,7 +440,7 @@ try {
 	if (has_obs_luid) {
 		std::scoped_lock lock(g_amf_pool_mutex);
 		for (auto &slot : g_amf_pool) {
-			if (slot && slot->refcount > 0 && slot->device && slot->context && slot->has_luid &&
+			if (slot && slot->refcount > 0 && slot->device && slot->context &&
 			    amf_luid_equal(slot->luid, obs_luid) && slot->device->GetDeviceRemovedReason() == S_OK) {
 				slot->refcount++;
 				enc->shared_dev = slot.get();
@@ -507,11 +506,12 @@ try {
 		}
 	}
 
-	/* Elevate AMD encoder GPU thread priority to prevent game starvation on 1-PC setups */
+	/* Elevate AMD encoder GPU thread priority & keep DXGI frame latency at 1 */
 	{
-		ComQIPtr<IDXGIDevice> dxgi_dev(device);
-		if (dxgi_dev) {
-			dxgi_dev->SetGPUThreadPriority(1);
+		ComQIPtr<IDXGIDevice1> dxgi_dev1(device);
+		if (dxgi_dev1) {
+			dxgi_dev1->SetGPUThreadPriority(1);
+			dxgi_dev1->SetMaximumFrameLatency(1);
 		}
 	}
 
@@ -519,7 +519,7 @@ try {
 	{
 		std::scoped_lock lock(g_amf_pool_mutex);
 		for (auto &slot : g_amf_pool) {
-			if (slot && slot->refcount > 0 && slot->device && slot->context && slot->has_luid &&
+			if (slot && slot->refcount > 0 && slot->device && slot->context &&
 			    amf_luid_equal(slot->luid, desc.AdapterLuid) &&
 			    slot->device->GetDeviceRemovedReason() == S_OK) {
 				slot->refcount++;
@@ -533,7 +533,6 @@ try {
 
 		auto slot = std::make_unique<shared_amf_d3d11>();
 		slot->luid = desc.AdapterLuid;
-		slot->has_luid = true;
 		slot->device = device;
 		slot->context = context;
 		slot->refcount = 1;
@@ -1018,12 +1017,10 @@ try {
 	/* Serialize immediate-context copy when sharing 1 D3D11 device across
 	 * tracks, and skip redundant context->Flush() since ReleaseSync()
 	 * already flushes the D3D11 command queue to WDDM. */
-	if (enc->shared_dev) {
-		std::scoped_lock lock(enc->shared_dev->ctx_lock);
-		km->AcquireSync(lock_key, INFINITE);
-		context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
-		km->ReleaseSync(*next_key);
-	} else {
+	{
+		std::unique_lock<std::mutex> ctx_guard;
+		if (enc->shared_dev)
+			ctx_guard = std::unique_lock<std::mutex>(enc->shared_dev->ctx_lock);
 		km->AcquireSync(lock_key, INFINITE);
 		context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
 		km->ReleaseSync(*next_key);

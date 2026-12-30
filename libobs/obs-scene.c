@@ -1117,6 +1117,81 @@ static inline bool current_matrix_is_identity(void)
 	return memcmp(&cur, &identity, sizeof(cur)) == 0;
 }
 
+static bool is_item_opaque_fullscreen(const struct obs_scene_item *item, float scene_w, float scene_h)
+{
+	if (!item || !item->source || !item->user_visible || item->item_render || item->is_group || item->is_scene)
+		return false;
+	if (item->blend_type != OBS_BLEND_NORMAL || !item->aabb_valid || fabsf(item->rot) > 1e-4f)
+		return false;
+	if (transition_active(item->show_transition) || transition_active(item->hide_transition))
+		return false;
+	if (item->source->filters.num != 0)
+		return false;
+	if (item->aabb_min.x > 0.0f || item->aabb_min.y > 0.0f || item->aabb_max.x < scene_w ||
+	    item->aabb_max.y < scene_h)
+		return false;
+	if (obs_source_get_width(item->source) == 0 || obs_source_get_height(item->source) == 0)
+		return false;
+
+	const char *id = item->source->info.id;
+	if (!id)
+		return false;
+	if (strcmp(id, "monitor_capture") == 0)
+		return true;
+	if (strcmp(id, "game_capture") == 0)
+		return !item->source->context.settings ||
+		       !obs_data_get_bool(item->source->context.settings, "allow_transparency");
+	return false;
+}
+
+bool obs_view_has_opaque_fullscreen_base(struct obs_view *view, uint32_t base_w, uint32_t base_h)
+{
+	if (!view || !base_w || !base_h)
+		return false;
+
+	pthread_mutex_lock(&view->channels_mutex);
+	obs_source_t *ch0 = obs_source_get_ref(view->channels[0]);
+	pthread_mutex_unlock(&view->channels_mutex);
+
+	if (!ch0)
+		return false;
+	if (ch0->removed) {
+		obs_source_release(ch0);
+		return false;
+	}
+
+	obs_source_t *scene_src = NULL;
+	if (ch0->info.type == OBS_SOURCE_TYPE_TRANSITION) {
+		if (obs_transition_get_time(ch0) >= 1.0f) {
+			scene_src = obs_transition_get_active_source(ch0);
+		}
+		obs_source_release(ch0);
+	} else {
+		scene_src = ch0;
+	}
+
+	if (!scene_src)
+		return false;
+
+	bool result = false;
+	if (scene_src->info.type == OBS_SOURCE_TYPE_SCENE && scene_src->filters.num == 0) {
+		struct obs_scene *scene = scene_src->context.data;
+		if (scene && !scene->is_group) {
+			video_lock(scene);
+			for (struct obs_scene_item *it = scene->first_item; it; it = it->next) {
+				if (it->user_visible || transition_active(it->hide_transition)) {
+					result = is_item_opaque_fullscreen(it, (float)base_w, (float)base_h);
+					break;
+				}
+			}
+			video_unlock(scene);
+		}
+	}
+
+	obs_source_release(scene_src);
+	return result;
+}
+
 static void scene_video_render(void *data, gs_effect_t *effect)
 {
 	obs_scene_item_ptr_array_t remove_items;
@@ -1140,6 +1215,7 @@ static void scene_video_render(void *data, gs_effect_t *effect)
 	gs_blend_state_push();
 	gs_reset_blend_state();
 
+	bool first_drawn = true;
 	item = scene->first_item;
 	while (item) {
 		if (item->user_visible || transition_active(item->hide_transition)) {
@@ -1158,7 +1234,15 @@ static void scene_video_render(void *data, gs_effect_t *effect)
 				if ((item->source->info.output_flags & OBS_SOURCE_ASYNC) != 0)
 					obs_source_prepare_async_video(item->source);
 			} else {
+				const bool opaque_base =
+					first_drawn && can_cull_canvas &&
+					is_item_opaque_fullscreen(item, scene_w, scene_h);
+				if (opaque_base)
+					gs_enable_blending(false);
 				render_item(item);
+				if (opaque_base)
+					gs_enable_blending(true);
+				first_drawn = false;
 			}
 		}
 

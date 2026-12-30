@@ -252,6 +252,8 @@ struct gs_exports {
 	gs_texture_t *(*device_texture_open_nt_shared)(gs_device_t *device, uint32_t handle);
 	uint32_t (*device_texture_get_shared_handle)(gs_texture_t *tex);
 	gs_texture_t *(*device_texture_wrap_obj)(gs_device_t *device, void *obj);
+	bool (*device_texture_set_subimage)(gs_device_t *device, gs_texture_t *tex, const uint8_t *data,
+					    uint32_t linesize, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 	int (*device_texture_acquire_sync)(gs_texture_t *tex, uint64_t key, uint32_t ms);
 	int (*device_texture_release_sync)(gs_texture_t *tex, uint64_t key);
 

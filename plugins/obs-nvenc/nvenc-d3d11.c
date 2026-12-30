@@ -51,6 +51,51 @@ static bool get_obs_adapter_luid(LUID *luid_out)
 	return found;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Shared D3D11 Device Pool (1 shared ID3D11Device per GPU LUID)             */
+/* Avoids spawning 2-5 separate WDDM devices in Enhanced Broadcasting /      */
+/* simultaneous Stream + Recording setups.                                   */
+
+#define MAX_SHARED_NVENC_DEVICES 8
+
+struct shared_nvenc_d3d11 {
+	LUID luid;
+	bool has_luid;
+	ID3D11Device *device;
+	ID3D11DeviceContext *context;
+	CRITICAL_SECTION ctx_lock;
+	uint32_t refcount;
+};
+
+static INIT_ONCE g_nvenc_pool_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_nvenc_pool_lock;
+static struct shared_nvenc_d3d11 g_nvenc_pool[MAX_SHARED_NVENC_DEVICES];
+
+static BOOL CALLBACK init_nvenc_pool_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	UNUSED_PARAMETER(once);
+	UNUSED_PARAMETER(param);
+	UNUSED_PARAMETER(ctx);
+	InitializeCriticalSection(&g_nvenc_pool_lock);
+	return TRUE;
+}
+
+static inline void lock_nvenc_pool(void)
+{
+	InitOnceExecuteOnce(&g_nvenc_pool_once, init_nvenc_pool_lock_cb, NULL, NULL);
+	EnterCriticalSection(&g_nvenc_pool_lock);
+}
+
+static inline void unlock_nvenc_pool(void)
+{
+	LeaveCriticalSection(&g_nvenc_pool_lock);
+}
+
+static inline bool luid_equal(LUID a, LUID b)
+{
+	return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
 	HMODULE dxgi = get_lib(enc, "DXGI.dll");
@@ -59,8 +104,8 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	PFN_D3D11_CREATE_DEVICE create_device;
 	IDXGIFactory1 *factory;
 	IDXGIAdapter *adapter = NULL;
-	ID3D11Device *device;
-	ID3D11DeviceContext *context;
+	ID3D11Device *device = NULL;
+	ID3D11DeviceContext *context = NULL;
 	LUID obs_luid = {0, 0};
 	bool has_obs_luid;
 	HRESULT hr;
@@ -71,6 +116,30 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
+	has_obs_luid = get_obs_adapter_luid(&obs_luid);
+
+	/* 1. Try reusing an existing healthy shared D3D11 device on the same GPU LUID */
+	lock_nvenc_pool();
+	for (size_t i = 0; i < MAX_SHARED_NVENC_DEVICES; i++) {
+		struct shared_nvenc_d3d11 *slot = &g_nvenc_pool[i];
+		if (slot->refcount > 0 && slot->device && slot->context && slot->has_luid == has_obs_luid &&
+		    (!has_obs_luid || luid_equal(slot->luid, obs_luid))) {
+			if (slot->device->lpVtbl->GetDeviceRemovedReason(slot->device) == S_OK) {
+				slot->refcount++;
+				slot->device->lpVtbl->AddRef(slot->device);
+				slot->context->lpVtbl->AddRef(slot->context);
+				enc->shared_dev = slot;
+				enc->device = slot->device;
+				enc->context = slot->context;
+				info("Reusing shared NVENC D3D11 device (active sessions on GPU: %u)", slot->refcount);
+				unlock_nvenc_pool();
+				return true;
+			}
+		}
+	}
+	unlock_nvenc_pool();
+
+	/* 2. Create a new D3D11 device matched to OBS's adapter LUID */
 	create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
 	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
 
@@ -85,14 +154,12 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	has_obs_luid = get_obs_adapter_luid(&obs_luid);
 	if (has_obs_luid) {
 		IDXGIAdapter1 *adapter1 = NULL;
 		for (UINT i = 0; factory->lpVtbl->EnumAdapters1(factory, i, &adapter1) != DXGI_ERROR_NOT_FOUND; i++) {
 			DXGI_ADAPTER_DESC1 desc1;
 			if (SUCCEEDED(adapter1->lpVtbl->GetDesc1(adapter1, &desc1)) &&
-			    desc1.AdapterLuid.LowPart == obs_luid.LowPart &&
-			    desc1.AdapterLuid.HighPart == obs_luid.HighPart) {
+			    luid_equal(desc1.AdapterLuid, obs_luid)) {
 				adapter = (IDXGIAdapter *)adapter1;
 				break;
 			}
@@ -120,17 +187,65 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
+	/* Enable D3D11 multithread protection (required when sharing 1 device across NVENC sessions) */
 	{
-		IDXGIDevice *dxgi_dev = NULL;
-		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_dev)) &&
-		    dxgi_dev) {
-			HRESULT prio_hr = dxgi_dev->lpVtbl->SetGPUThreadPriority(dxgi_dev, 1);
+		ID3D11Multithread *mt = NULL;
+		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_ID3D11Multithread, (void **)&mt)) && mt) {
+			mt->lpVtbl->SetMultithreadProtected(mt, TRUE);
+			mt->lpVtbl->Release(mt);
+		}
+	}
+
+	{
+		IDXGIDevice1 *dxgi_dev1 = NULL;
+		if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice1, (void **)&dxgi_dev1)) &&
+		    dxgi_dev1) {
+			HRESULT prio_hr = dxgi_dev1->lpVtbl->SetGPUThreadPriority(dxgi_dev1, 1);
 			if (FAILED(prio_hr) && prio_hr != E_ACCESSDENIED) {
 				debug("SetGPUThreadPriority failed: 0x%08lX", (unsigned long)prio_hr);
 			}
-			dxgi_dev->lpVtbl->Release(dxgi_dev);
+			dxgi_dev1->lpVtbl->SetMaximumFrameLatency(dxgi_dev1, 1);
+			dxgi_dev1->lpVtbl->Release(dxgi_dev1);
 		}
 	}
+
+	/* 3. Publish in shared pool (handling race if another thread created one concurrently) */
+	lock_nvenc_pool();
+	struct shared_nvenc_d3d11 *free_slot = NULL;
+	for (size_t i = 0; i < MAX_SHARED_NVENC_DEVICES; i++) {
+		struct shared_nvenc_d3d11 *slot = &g_nvenc_pool[i];
+		if (slot->refcount > 0 && slot->device && slot->context && slot->has_luid == has_obs_luid &&
+		    (!has_obs_luid || luid_equal(slot->luid, obs_luid)) &&
+		    slot->device->lpVtbl->GetDeviceRemovedReason(slot->device) == S_OK) {
+			slot->refcount++;
+			slot->device->lpVtbl->AddRef(slot->device);
+			slot->context->lpVtbl->AddRef(slot->context);
+			enc->shared_dev = slot;
+			enc->device = slot->device;
+			enc->context = slot->context;
+			unlock_nvenc_pool();
+			context->lpVtbl->Release(context);
+			device->lpVtbl->Release(device);
+			return true;
+		}
+		if (slot->refcount == 0 && !free_slot) {
+			free_slot = slot;
+		}
+	}
+
+	if (free_slot) {
+		free_slot->luid = obs_luid;
+		free_slot->has_luid = has_obs_luid;
+		free_slot->device = device;
+		free_slot->context = context;
+		InitializeCriticalSection(&free_slot->ctx_lock);
+		free_slot->refcount = 1;
+		/* Pool holds 1 ref; enc holds 1 ref */
+		device->lpVtbl->AddRef(device);
+		context->lpVtbl->AddRef(context);
+		enc->shared_dev = free_slot;
+	}
+	unlock_nvenc_pool();
 
 	enc->device = device;
 	enc->context = context;
@@ -147,9 +262,31 @@ void d3d11_free(struct nvenc_data *enc)
 	}
 	if (enc->context) {
 		enc->context->lpVtbl->Release(enc->context);
+		enc->context = NULL;
 	}
 	if (enc->device) {
 		enc->device->lpVtbl->Release(enc->device);
+		enc->device = NULL;
+	}
+	if (enc->shared_dev) {
+		ID3D11Device *pool_dev = NULL;
+		ID3D11DeviceContext *pool_ctx = NULL;
+		lock_nvenc_pool();
+		if (enc->shared_dev->refcount > 0 && --enc->shared_dev->refcount == 0) {
+			pool_dev = enc->shared_dev->device;
+			pool_ctx = enc->shared_dev->context;
+			enc->shared_dev->device = NULL;
+			enc->shared_dev->context = NULL;
+			DeleteCriticalSection(&enc->shared_dev->ctx_lock);
+		}
+		unlock_nvenc_pool();
+		if (pool_ctx) {
+			pool_ctx->lpVtbl->Release(pool_ctx);
+		}
+		if (pool_dev) {
+			pool_dev->lpVtbl->Release(pool_dev);
+		}
+		enc->shared_dev = NULL;
 	}
 }
 
@@ -305,11 +442,19 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
+	if (enc->shared_dev) {
+		EnterCriticalSection(&enc->shared_dev->ctx_lock);
+	}
+
 	km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
 
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 
 	km->lpVtbl->ReleaseSync(km, *next_key);
+
+	if (enc->shared_dev) {
+		LeaveCriticalSection(&enc->shared_dev->ctx_lock);
+	}
 
 	/* ------------------------------------ */
 	/* map output tex so nvenc can use it   */

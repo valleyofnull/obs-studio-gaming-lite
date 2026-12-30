@@ -49,6 +49,7 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 
 	video->conversion_needed = false;
 	video->fused_nv12_scale = false;
+	video->fused_nv12_bicubic = false;
 	video->conversion_techs[0] = NULL;
 	video->conversion_techs[1] = NULL;
 	video->conversion_techs[2] = NULL;
@@ -71,12 +72,24 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		video->conversion_width_i = 1.f / (float)info->width;
 		if (video->gpu_conversion && info->colorspace != VIDEO_CS_2100_PQ &&
 		    info->colorspace != VIDEO_CS_2100_HLG &&
-		    (info->width != video->ovi.base_width || info->height != video->ovi.base_height) &&
-		    (video->ovi.scale_type == OBS_SCALE_BILINEAR ||
-		     (labs((long)video->ovi.base_width - (long)info->width) <= 16 &&
-		      labs((long)video->ovi.base_height - (long)info->height) <= 16))) {
-			video->fused_nv12_scale = true;
-			video->conversion_techs[0] = "NV12_Y_Sampled";
+		    (info->width != video->ovi.base_width || info->height != video->ovi.base_height)) {
+			const bool close_res = (labs((long)video->ovi.base_width - (long)info->width) <= 16 &&
+						labs((long)video->ovi.base_height - (long)info->height) <= 16);
+			const bool half_or_larger = (info->width >= (video->ovi.base_width / 2) &&
+						     info->height >= (video->ovi.base_height / 2));
+			if (video->ovi.scale_type == OBS_SCALE_BILINEAR || close_res) {
+				video->fused_nv12_scale = true;
+				video->conversion_techs[0] = "NV12_Y_Sampled";
+			} else if (half_or_larger && (video->ovi.scale_type == OBS_SCALE_BICUBIC ||
+						      video->ovi.scale_type == OBS_SCALE_LANCZOS)) {
+				video->fused_nv12_scale = true;
+				video->fused_nv12_bicubic = true;
+				video->conversion_techs[0] = (video->ovi.scale_type == OBS_SCALE_LANCZOS)
+								     ? "NV12_Y_Lanczos"
+								     : "NV12_Y_Bicubic";
+			} else {
+				video->conversion_techs[0] = "NV12_Y";
+			}
 		} else {
 			video->conversion_techs[0] = "NV12_Y";
 		}
@@ -653,6 +666,8 @@ static int obs_init_graphics(struct obs_video_info *ovi)
 		video->conv_param_height_d2 = gs_effect_get_param_by_name(c, "height_d2");
 		video->conv_param_width_x2_i = gs_effect_get_param_by_name(c, "width_x2_i");
 		video->conv_param_height_x2_i = gs_effect_get_param_by_name(c, "height_x2_i");
+		video->conv_param_src_dimension = gs_effect_get_param_by_name(c, "src_dimension");
+		video->conv_param_src_dimension_i = gs_effect_get_param_by_name(c, "src_dimension_i");
 		video->conv_param_color_vec0 = gs_effect_get_param_by_name(c, "color_vec0");
 		video->conv_param_color_vec1 = gs_effect_get_param_by_name(c, "color_vec1");
 		video->conv_param_color_vec2 = gs_effect_get_param_by_name(c, "color_vec2");
@@ -972,6 +987,8 @@ static void obs_free_graphics(void)
 		video->conv_param_height_d2 = NULL;
 		video->conv_param_width_x2_i = NULL;
 		video->conv_param_height_x2_i = NULL;
+		video->conv_param_src_dimension = NULL;
+		video->conv_param_src_dimension_i = NULL;
 		video->conv_param_color_vec0 = NULL;
 		video->conv_param_color_vec1 = NULL;
 		video->conv_param_color_vec2 = NULL;

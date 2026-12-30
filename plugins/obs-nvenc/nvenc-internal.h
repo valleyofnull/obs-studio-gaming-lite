@@ -11,6 +11,7 @@
 #include <dxgi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -76,6 +77,7 @@ struct nvenc_data {
 	bool first_packet;
 	bool can_change_bitrate;
 	bool non_texture;
+	bool async_mode;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;
@@ -90,6 +92,7 @@ struct nvenc_data {
 
 #ifdef _WIN32
 	DARRAY(struct nv_texture) textures;
+	struct shared_nvenc_d3d11 *shared_dev;
 	ID3D11Device *device;
 	ID3D11DeviceContext *context;
 #endif
@@ -138,6 +141,9 @@ struct handle_tex {
 /* Bitstream buffer */
 struct nv_bitstream {
 	void *ptr;
+#ifdef _WIN32
+	HANDLE completion_event;
+#endif
 };
 
 /** Mapped resources **/

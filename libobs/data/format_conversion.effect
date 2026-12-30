@@ -25,6 +25,8 @@ uniform float     width_d2;
 uniform float     height_d2;
 uniform float     width_x2_i;
 uniform float     height_x2_i;
+uniform float2    src_dimension;
+uniform float2    src_dimension_i;
 uniform float     maximum_over_sdr_white_nits;
 uniform float     sdr_white_nits_over_maximum;
 uniform float     hlg_exponent;
@@ -245,6 +247,127 @@ float PS_Y_Sampled(FragTex frag_in) : TARGET
 	float3 rgb = image.Sample(def_sampler, frag_in.uv).rgb;
 	float y = dot(color_vec0.xyz, rgb) + color_vec0.w;
 	return y;
+}
+
+float4 bicubic_weight4(float x)
+{
+	return float4(
+		((-0.75 * x + 1.5) * x - 0.75) * x,
+		(1.25 * x - 2.25) * x * x + 1.0,
+		((-1.25 * x + 1.5) * x + 0.75) * x,
+		(0.75 * x - 0.75) * x * x);
+}
+
+float PS_Y_Bicubic(FragTex frag_in) : TARGET
+{
+	float2 pos = frag_in.uv * src_dimension;
+	float2 pos1 = floor(pos - 0.5) + 0.5;
+	float2 f = pos - pos1;
+
+	float4 rowtaps = bicubic_weight4(f.x);
+	float4 coltaps = bicubic_weight4(f.y);
+
+	float2 uv1 = pos1 * src_dimension_i;
+	float2 uv0 = uv1 - src_dimension_i;
+	float2 uv2 = uv1 + src_dimension_i;
+	float2 uv3 = uv2 + src_dimension_i;
+
+	float u_weight_sum = rowtaps.y + rowtaps.z;
+	float u_middle = uv1.x + (rowtaps.z * src_dimension_i.x / u_weight_sum);
+
+	float v_weight_sum = coltaps.y + coltaps.z;
+	float v_middle = uv1.y + (coltaps.z * src_dimension_i.y / v_weight_sum);
+
+	int2 coord_tl = int2(clamp(uv0 * src_dimension, 0.5, src_dimension - 0.5));
+	int2 coord_br = int2(clamp(uv3 * src_dimension, 0.5, src_dimension - 0.5));
+
+	float3 top = image.Load(int3(coord_tl, 0)).rgb * rowtaps.x;
+	top += image.Sample(def_sampler, float2(u_middle, uv0.y)).rgb * u_weight_sum;
+	top += image.Load(int3(coord_br.x, coord_tl.y, 0)).rgb * rowtaps.w;
+	float3 total = top * coltaps.x;
+
+	float3 middle = image.Sample(def_sampler, float2(uv0.x, v_middle)).rgb * rowtaps.x;
+	middle += image.Sample(def_sampler, float2(u_middle, v_middle)).rgb * u_weight_sum;
+	middle += image.Sample(def_sampler, float2(uv3.x, v_middle)).rgb * rowtaps.w;
+	total += middle * v_weight_sum;
+
+	float3 bottom = image.Load(int3(coord_tl.x, coord_br.y, 0)).rgb * rowtaps.x;
+	bottom += image.Sample(def_sampler, float2(u_middle, uv3.y)).rgb * u_weight_sum;
+	bottom += image.Load(int3(coord_br, 0)).rgb * rowtaps.w;
+	total += bottom * coltaps.w;
+
+	float3 rgb = srgb_linear_to_nonlinear(saturate(total));
+	return dot(color_vec0.xyz, rgb) + color_vec0.w;
+}
+
+void lanczos_weight6_conv(float f_neg, out float3 tap012, out float3 tap345)
+{
+	bool shifted = (f_neg < -0.5);
+	float t = shifted ? (f_neg + 1.0) : f_neg;
+
+	if (abs(t) < 1.0e-10) {
+		tap012 = shifted ? float3(0.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+		tap345 = shifted ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 0.0);
+		return;
+	}
+
+	float a = t * 1.047197551; // pi / 3
+	float s = sin(a);
+	float c = cos(a);
+	float hs = -0.5 * s;
+	float sc = 0.866025404 * c;
+	float s_neg = hs - sc;
+	float s_pos = hs + sc;
+
+	float3 num = shifted ? float3(s, s_neg, s_pos) : float3(s_neg, s_pos, s);
+	float3 x012 = float3(f_neg - 2.0, f_neg - 1.0, f_neg);
+	float3 x345 = float3(f_neg + 1.0, f_neg + 2.0, f_neg + 3.0);
+
+	tap012 = num / (x012 * x012);
+	tap345 = num / (x345 * x345);
+
+	float sum_i = 1.0 / (tap012.x + tap012.y + tap012.z + tap345.x + tap345.y + tap345.z);
+	tap012 *= sum_i;
+	tap345 *= sum_i;
+}
+
+float3 lanczos_row_conv(float3 u012, float3 u345, float v, float3 w012, float3 w345)
+{
+	return
+		image.Sample(def_sampler, float2(u012.x, v)).rgb * w012.x +
+		image.Sample(def_sampler, float2(u012.y, v)).rgb * w012.y +
+		image.Sample(def_sampler, float2(u012.z, v)).rgb * w012.z +
+		image.Sample(def_sampler, float2(u345.x, v)).rgb * w345.x +
+		image.Sample(def_sampler, float2(u345.y, v)).rgb * w345.y +
+		image.Sample(def_sampler, float2(u345.z, v)).rgb * w345.z;
+}
+
+float PS_Y_Lanczos(FragTex frag_in) : TARGET
+{
+	float2 pos = frag_in.uv * src_dimension;
+	float2 pos2 = floor(pos - 0.5) + 0.5;
+	float2 f = pos2 - pos;
+
+	float3 rowtap012, rowtap345, coltap012, coltap345;
+	lanczos_weight6_conv(f.x, rowtap012, rowtap345);
+	lanczos_weight6_conv(f.y, coltap012, coltap345);
+
+	float2 p2 = pos2 * src_dimension_i;
+	float3 u012 = float3(p2.x - 2.0 * src_dimension_i.x, p2.x - src_dimension_i.x, p2.x);
+	float3 u345 = float3(p2.x + src_dimension_i.x, p2.x + 2.0 * src_dimension_i.x, p2.x + 3.0 * src_dimension_i.x);
+	float3 v012 = float3(p2.y - 2.0 * src_dimension_i.y, p2.y - src_dimension_i.y, p2.y);
+	float3 v345 = float3(p2.y + src_dimension_i.y, p2.y + 2.0 * src_dimension_i.y, p2.y + 3.0 * src_dimension_i.y);
+
+	float3 total =
+		lanczos_row_conv(u012, u345, v012.x, rowtap012, rowtap345) * coltap012.x +
+		lanczos_row_conv(u012, u345, v012.y, rowtap012, rowtap345) * coltap012.y +
+		lanczos_row_conv(u012, u345, v012.z, rowtap012, rowtap345) * coltap012.z +
+		lanczos_row_conv(u012, u345, v345.x, rowtap012, rowtap345) * coltap345.x +
+		lanczos_row_conv(u012, u345, v345.y, rowtap012, rowtap345) * coltap345.y +
+		lanczos_row_conv(u012, u345, v345.z, rowtap012, rowtap345) * coltap345.z;
+
+	float3 rgb = srgb_linear_to_nonlinear(saturate(total));
+	return dot(color_vec0.xyz, rgb) + color_vec0.w;
 }
 
 float PS_P010_PQ_Y_709_2020(FragPos frag_in) : TARGET
@@ -1204,6 +1327,24 @@ technique NV12_Y_Sampled
 	{
 		vertex_shader = VSTexPos(id);
 		pixel_shader  = PS_Y_Sampled(frag_in);
+	}
+}
+
+technique NV12_Y_Bicubic
+{
+	pass
+	{
+		vertex_shader = VSTexPos(id);
+		pixel_shader  = PS_Y_Bicubic(frag_in);
+	}
+}
+
+technique NV12_Y_Lanczos
+{
+	pass
+	{
+		vertex_shader = VSTexPos(id);
+		pixel_shader  = PS_Y_Lanczos(frag_in);
 	}
 }
 
