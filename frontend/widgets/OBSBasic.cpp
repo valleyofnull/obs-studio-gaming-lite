@@ -44,6 +44,9 @@
 #include <utility/QuickTransition.hpp>
 #include <utility/SceneRenameDelegate.hpp>
 #include <utility/ScreenshotObj.hpp>
+#ifdef _WIN32
+#include <utility/AutoUpdateThread.hpp>
+#endif
 #if defined(_WIN32) || defined(WHATSNEW_ENABLED)
 #include <utility/WhatsNewInfoThread.hpp>
 #endif
@@ -1207,7 +1210,8 @@ void OBSBasic::OBSInit()
 		config_save_safe(App()->GetAppConfig(), "tmp", nullptr);
 	}
 #endif
-	TimedCheckForUpdates();
+	/* Check GitHub releases asynchronously 1.5s after boot (0 ms startup slowdown) */
+	QTimer::singleShot(1500, this, &OBSBasic::TimedCheckForUpdates);
 
 	emit userSettingChanged("BasicWindow", "VerticalVolumeControl");
 
@@ -1227,11 +1231,9 @@ void OBSBasic::OBSInit()
 
 	ui->sources->UpdateIcons();
 
-	/* Always remove updater & repair actions in this custom fork */
+	/* Remove official OBS repair action; keep Check for Updates wired to OBS Lite GitHub */
 	delete ui->actionRepair;
 	ui->actionRepair = nullptr;
-	delete ui->actionCheckForUpdates;
-	ui->actionCheckForUpdates = nullptr;
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 	delete ui->actionShowCrashLogs;
@@ -1308,7 +1310,14 @@ void OBSBasic::applicationShutdown() noexcept
 #endif
 
 	if (updateCheckThread && updateCheckThread->isRunning()) {
-		updateCheckThread->wait();
+#ifdef _WIN32
+		if (auto *ut = qobject_cast<AutoUpdateThread *>(updateCheckThread.data()))
+			ut->requestCancel();
+#endif
+		while (updateCheckThread->isRunning()) {
+			QApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+			updateCheckThread->wait(20);
+		}
 	}
 
 	if (patronJsonThread && patronJsonThread->isRunning()) {
@@ -1882,6 +1891,21 @@ void OBSBasic::InitEsportMenu()
 		ui->statusbar->showMessage(QTStr("Basic.Esport.RestartRequired"), 5000);
 	});
 
+#ifdef _WIN32
+	esportMenu->addSeparator();
+	const bool isFrLocale = obs_get_locale() && (strncmp(obs_get_locale(), "fr", 2) == 0);
+	const bool autoUpdateGitHub = config_has_user_value(userCfg, "BasicWindow", "AutoUpdateGitHub")
+					      ? config_get_bool(userCfg, "BasicWindow", "AutoUpdateGitHub")
+					      : true;
+	QAction *autoUpdateAct = esportMenu->addAction(
+		QString::fromUtf8(isFrLocale ? "Mise à jour auto (GitHub)" : "Auto-update (GitHub)"));
+	autoUpdateAct->setCheckable(true);
+	autoUpdateAct->setChecked(autoUpdateGitHub);
+	connect(autoUpdateAct, &QAction::toggled, this, [](bool checked) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "AutoUpdateGitHub", checked);
+	});
+#endif
+
 	/* One-click Esport Lock toggle pill in the status bar */
 	esportModeButton = new QPushButton(QTStr("Basic.Esport.StatusButton.Off"), ui->statusbar);
 	esportModeButton->setCheckable(true);
@@ -2093,7 +2117,14 @@ void OBSBasic::closeWindow()
 		whatsNewInitThread->wait();
 	}
 	if (updateCheckThread) {
-		updateCheckThread->wait();
+#ifdef _WIN32
+		if (auto *ut = qobject_cast<AutoUpdateThread *>(updateCheckThread.data()))
+			ut->requestCancel();
+#endif
+		while (updateCheckThread->isRunning()) {
+			QApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+			updateCheckThread->wait(20);
+		}
 	}
 	if (logUploadThread) {
 		logUploadThread->wait();
