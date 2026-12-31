@@ -12,18 +12,18 @@ The goal is simple: cut OBS's GPU, VRAM, CPU, and RAM usage roughly in half with
 
 ## Downloads
 
-Portable Windows 10/11 64-bit builds are on the [Releases page](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest):
+Windows 10/11 64-bit `.exe` installers and portable `.zip` builds are on the [Releases page](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/latest):
 
-| Build | CPU requirement | Notes | Download |
-| :--- | :--- | :--- | :---: |
-| OBS Lite 33.1.0 (AVX2) | Intel Haswell (2013+) / AMD Zen+ | Recommended for most PCs. Built with `/arch:AVX2` + FMA for SIMD audio mixing and faster GPU readback. | [Download AVX2 ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-AVX2.zip) |
-| OBS Lite 33.1.0 (Universal SSE2) | Any 64-bit x64 CPU | Same optimizations as the AVX2 build, compiled without `/arch:AVX2` for older CPUs. | [Download Universal ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-Universal-SSE2.zip) |
+| Build | CPU requirement | Notes | Installer (.exe) | Portable (.zip) |
+| :--- | :--- | :--- | :---: | :---: |
+| OBS Lite 33.1.0 (AVX2) | Intel Haswell (2013+) / AMD Zen+ | Recommended for most PCs. Built with `/arch:AVX2` + FMA for SIMD audio mixing and faster GPU readback. | [Download Setup.exe](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-AVX2-Setup.exe) | [Download ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-AVX2.zip) |
+| OBS Lite 33.1.0 (Universal SSE2) | Any 64-bit x64 CPU | Same optimizations as the AVX2 build, compiled without `/arch:AVX2` for older CPUs. | [Download Setup.exe](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-Universal-SSE2-Setup.exe) | [Download ZIP](https://github.com/valleyofnull/obs-studio-gaming-lite/releases/download/v33.1.0-lite/OBS-Lite-33.1.0-Windows-x64-Universal-SSE2.zip) |
 
 ### Setup
 
-1. Extract the zip anywhere on your PC.
-2. Run `bin\64bit\obs64.exe`. Your existing OBS profiles and scene collections carry over automatically.
-3. Optional, if you use Browser Sources or Browser Docks: add the extracted folder to Windows Security -> Virus & threat protection -> Exclusions so Microsoft Defender doesn't scan the unsigned ~230 MB `libcef.dll` the first time a browser source loads. Without browser sources, `libcef.dll` is now delay-loaded and never mapped into memory at all (~0.7s startup, ~165 MB RAM).
+1. Run the `Setup.exe` installer (supports system-wide or per-user install and creates Start Menu / Desktop shortcuts), or extract the portable `.zip` and launch `bin\64bit\obs64.exe`. Your existing OBS profiles and scene collections carry over automatically.
+2. OBS Lite checks this GitHub repository for new releases automatically at startup, verifies SHA-256, and updates in place without touching your settings. You can also check manually under Help -> Check for Updates or toggle startup checks in the `Light` menu.
+3. Optional, if you use Browser Sources or Browser Docks: add the install folder to Windows Security -> Virus & threat protection -> Exclusions so Microsoft Defender doesn't scan the unsigned ~230 MB `libcef.dll` the first time a browser source loads. Without browser sources, `libcef.dll` is delay-loaded and never mapped into memory at all (~0.7s startup, ~125-165 MB RAM).
 4. Hit `Light: ON` in the bottom status bar (or bind a hotkey) when you go in game.
 
 ## Performance
@@ -51,7 +51,7 @@ In real single-PC gaming, FPS loss on a 1-track stream or recording drops from r
 - Independent preview FPS cap (`Unlimited`, `30 FPS`, `15 FPS`, `10 FPS`) that does not touch stream or recording FPS.
 - Opt-in Lightweight Encoding for Twitch Enhanced Broadcasting under Settings -> Stream (off by default). Supports NVIDIA NVENC, AMD AMF, and Intel Arc/QSV with controls for main track preset, main track multipass, secondary tracks (720p and below), and CUDA/compute features (Look-ahead/AQ). If stream startup fails with overrides, OBS falls back to the platform's exact settings and retries.
 - Extra controls for NVIDIA Video FX camera filters (AI processing resolution from Native down to 288p, max AI FPS cap, idle VRAM unload after 15/30/60s, async double-buffer) and native VST3 filters (automatic 0% CPU DSP bypass after 500 ms of mute or silence).
-- Official OBS updater and file-integrity repair are removed so upstream updates cannot overwrite OBS Lite.
+- GitHub auto-updater and Windows `.exe` installer: official OBS `obsproject.com` updates and file-integrity repairs remain disabled so upstream updates cannot overwrite OBS Lite. Instead, OBS Lite checks `valleyofnull/obs-studio-gaming-lite` asynchronously on startup (0 ms boot impact), matches your edition (`AVX2` or `Universal-SSE2`) and install type (`.exe` installer or portable `.zip`), verifies SHA-256, updates automatically, and relaunches OBS without touching profiles, scenes, or active streams.
 
 ### Engine, encoders, and Replay Buffer
 

@@ -20,6 +20,9 @@
 #include "OBSBasic.hpp"
 
 #include <dialogs/OBSWhatsNew.hpp>
+#ifdef _WIN32
+#include <utility/AutoUpdateThread.hpp>
+#endif
 
 #ifdef ENABLE_SPARKLE_UPDATER
 #include <utility/MacUpdateThread.hpp>
@@ -166,15 +169,35 @@ void OBSBasic::ShowWhatsNew(const QString &url)
 
 void OBSBasic::TimedCheckForUpdates()
 {
-	/* Updater permanently disabled in this fork */
-	return;
+#ifdef _WIN32
+	if (App()->IsUpdaterDisabled() || isClosing())
+		return;
+	config_t *userCfg = App()->GetUserConfig();
+	const bool autoEnabled = config_has_user_value(userCfg, "BasicWindow", "AutoUpdateGitHub")
+					 ? config_get_bool(userCfg, "BasicWindow", "AutoUpdateGitHub")
+					 : true;
+	if (!autoEnabled)
+		return;
+	CheckForUpdates(false);
+#endif
 }
 
 void OBSBasic::CheckForUpdates(bool manualUpdate)
 {
-	/* Updater permanently disabled in this fork */
+#ifdef _WIN32
+	if (isClosing())
+		return;
+	if (updateCheckThread && updateCheckThread->isRunning())
+		return;
+	if (ui->actionCheckForUpdates)
+		ui->actionCheckForUpdates->setEnabled(false);
+
+	AutoUpdateThread *thread = new AutoUpdateThread(manualUpdate, false);
+	updateCheckThread.reset(thread);
+	updateCheckThread->start();
+#else
 	UNUSED_PARAMETER(manualUpdate);
-	return;
+#endif
 }
 
 void OBSBasic::MacBranchesFetched(const QString &branch, bool manualUpdate)
